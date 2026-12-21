@@ -1,3 +1,5 @@
+import type { Category } from "./api";
+
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 
 export function formatBytes(n: number): string {
@@ -25,9 +27,37 @@ export function formatEta(remaining: number, speed: number): string {
   return `${Math.floor(s / 86400)} 天`;
 }
 
+/** 格式化媒体时长(秒)为 M:SS 或 H:MM:SS。 */
+export function formatDuration(secs: number | null): string {
+  if (secs === null || !Number.isFinite(secs) || secs < 0) return "-";
+  const total = Math.floor(secs);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
 export function percent(downloaded: number, size: number | null): number {
   if (!size) return 0;
   return Math.min(100, (downloaded / size) * 100);
+}
+
+const CATEGORY_LABELS: Record<Category | "all", string> = {
+  all: "全部",
+  video: "视频",
+  audio: "音频",
+  archive: "压缩包",
+  program: "程序",
+  document: "文档",
+  model: "AI 模型",
+  image: "图片",
+  other: "其他",
+};
+
+/** 返回分类中文显示名。 */
+export function categoryLabel(cat: Category | "all"): string {
+  return CATEGORY_LABELS[cat];
 }
 
 export interface ParsedLinks {
@@ -37,9 +67,80 @@ export interface ParsedLinks {
   bt: string[];
 }
 
+export interface ClassifiedLinks {
+  http: string[];
+  bt: string[];
+  stream: string[];
+  video: string[];
+}
+
 const HTTP_RE = /^https?:\/\/\S+$/i;
 const THUNDER_RE = /^thunder:\/\/\S+$/i;
 const MAGNET_RE = /^magnet:\?(?:\S*?&)?xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})(?:&|$)/i;
+const HF_HOSTS = ["huggingface.co", "hf.co", "hf-mirror.com"];
+const VIDEO_HOSTS = [
+  "youtube.com",
+  "youtu.be",
+  "bilibili.com",
+  "b23.tv",
+  "x.com",
+  "twitter.com",
+  "tiktok.com",
+  "reddit.com",
+  "v.redd.it",
+  "vimeo.com",
+  "twitch.tv",
+  "dailymotion.com",
+  "douyin.com",
+  "nicovideo.jp",
+];
+const HF_BLOB_RE = /^(\/(?:(?:datasets|spaces)\/)?[^/]+(?:\/[^/]+)?)\/blob\/(.+)$/;
+
+function parseHttpUrl(raw: string): URL | null {
+  try {
+    const u = new URL(raw.trim());
+    return u.protocol === "http:" || u.protocol === "https:" ? u : null;
+  } catch {
+    return null;
+  }
+}
+
+function hostMatches(hostname: string, domains: string[]): boolean {
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  return domains.some((d) => host === d || host.endsWith(`.${d}`));
+}
+
+/** 是否为 HuggingFace 或其常用镜像域名链接。 */
+export function isHuggingFaceUrl(url: string): boolean {
+  const u = parseHttpUrl(url);
+  return u !== null && hostMatches(u.hostname, HF_HOSTS);
+}
+
+/** 将 HuggingFace /blob/ 网页链接转换为 /resolve/ 直链,保留查询参数与片段。 */
+export function normalizeHfUrl(url: string): string {
+  const u = parseHttpUrl(url);
+  if (!u || !hostMatches(u.hostname, HF_HOSTS)) return url;
+  if (u.pathname.includes("/resolve/")) return url;
+  const m = HF_BLOB_RE.exec(u.pathname);
+  if (!m) return url;
+  u.pathname = `${m[1]}/resolve/${m[2]}`;
+  return u.toString();
+}
+
+/** 是否为 HLS (.m3u8) 或 DASH (.mpd) 流媒体清单链接。 */
+export function isStreamUrl(url: string): boolean {
+  const u = parseHttpUrl(url);
+  if (!u) return false;
+  const p = u.pathname.toLowerCase();
+  return p.endsWith(".m3u8") || p.endsWith(".mpd");
+}
+
+/** 是否为常见在线视频站点页面链接(排除流媒体清单直链)。 */
+export function isVideoPageUrl(url: string): boolean {
+  const u = parseHttpUrl(url);
+  if (!u || isStreamUrl(url)) return false;
+  return hostMatches(u.hostname, VIDEO_HOSTS);
+}
 
 /** 提取 magnet 链接中的 btih(小写);非 magnet 返回 null。 */
 export function magnetHash(link: string): string | null {
@@ -107,6 +208,38 @@ export function parseLinks(text: string): ParsedLinks {
     }
   }
   return { http: [...http], bt };
+}
+
+/** 将多行文本中的链接细分为直链、BT、流媒体(HLS/DASH)与在线视频页,去重保序。 */
+export function classifyLinks(text: string): ClassifiedLinks {
+  const http = new Set<string>();
+  const stream = new Set<string>();
+  const video = new Set<string>();
+  const bt: string[] = [];
+  const hashes = new Set<string>();
+  for (const part of text.split(/\s+/)) {
+    const t = part.trim();
+    if (!t) continue;
+    const mag = resolveMagnet(t);
+    if (mag) {
+      const h = magnetHash(mag);
+      if (h && !hashes.has(h)) {
+        hashes.add(h);
+        bt.push(mag);
+      }
+      continue;
+    }
+    if (HTTP_RE.test(t)) {
+      if (isStreamUrl(t)) stream.add(t);
+      else if (isVideoPageUrl(t)) video.add(t);
+      else http.add(t);
+      continue;
+    }
+    if (THUNDER_RE.test(t)) {
+      http.add(t);
+    }
+  }
+  return { http: [...http], bt, stream: [...stream], video: [...video] };
 }
 
 /** 路径是否为 .torrent 文件(不区分大小写)。 */

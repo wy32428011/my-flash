@@ -6,13 +6,21 @@ use std::sync::Arc;
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
+use crate::engine::checksum::HashVerifyResult;
 use crate::engine::db::{Settings, Task};
-use crate::engine::manager::{AddResult, AddTorrentReq, Manager, NewItem};
-use crate::engine::probe::Probe;
+use crate::engine::manager::{
+    AddMediaReq, AddResult, AddStreamReq, AddTorrentReq, Manager, NewItem,
+};
+use crate::engine::media::{MediaInfo, ToolStatus};
+use crate::engine::probe::{HttpHeaders, Probe};
+use crate::engine::stream::StreamInfo;
 use crate::engine::torrent::{TorrentInfo, TorrentSource};
+use crate::services::bridge::{BridgeCallback, BridgeHandle};
 
 pub struct AppState {
     pub manager: Arc<Manager>,
+    pub bridge: Arc<tokio::sync::Mutex<Option<BridgeHandle>>>,
+    pub bridge_callback: BridgeCallback,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,8 +40,15 @@ pub fn list_tasks(state: State<'_, AppState>) -> CmdResult<Vec<Task>> {
 }
 
 #[tauri::command]
-pub async fn probe_url(state: State<'_, AppState>, url: String) -> CmdResult<Probe> {
-    Ok(state.manager.probe(&url).await?)
+pub async fn probe_url(
+    state: State<'_, AppState>,
+    url: String,
+    headers: Option<HttpHeaders>,
+) -> CmdResult<Probe> {
+    Ok(state
+        .manager
+        .probe_with_headers(&url, headers.unwrap_or_default())
+        .await?)
 }
 
 #[tauri::command]
@@ -58,13 +73,51 @@ pub async fn add_torrent(state: State<'_, AppState>, req: AddTorrentReq) -> CmdR
 }
 
 #[tauri::command]
+pub async fn inspect_stream(
+    state: State<'_, AppState>,
+    url: String,
+    headers: Option<HttpHeaders>,
+) -> CmdResult<StreamInfo> {
+    Ok(state.manager.inspect_stream(&url, headers).await?)
+}
+
+#[tauri::command]
+pub async fn add_stream(state: State<'_, AppState>, req: AddStreamReq) -> CmdResult<Task> {
+    Ok(state.manager.add_stream(req).await?)
+}
+
+#[tauri::command]
+pub async fn inspect_media(
+    state: State<'_, AppState>,
+    url: String,
+    headers: Option<HttpHeaders>,
+) -> CmdResult<MediaInfo> {
+    Ok(state.manager.inspect_media(&url, headers).await?)
+}
+
+#[tauri::command]
+pub async fn add_media(state: State<'_, AppState>, req: AddMediaReq) -> CmdResult<Task> {
+    Ok(state.manager.add_media(req).await?)
+}
+
+#[tauri::command]
 pub async fn pause_task(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
     Ok(state.manager.pause(id)?)
 }
 
 #[tauri::command]
+pub async fn pause_tasks(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<()> {
+    Ok(state.manager.pause_batch(ids)?)
+}
+
+#[tauri::command]
 pub async fn resume_task(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
     Ok(state.manager.resume(id)?)
+}
+
+#[tauri::command]
+pub async fn resume_tasks(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<()> {
+    Ok(state.manager.resume_batch(ids)?)
 }
 
 #[tauri::command]
@@ -88,6 +141,15 @@ pub async fn remove_task(state: State<'_, AppState>, id: i64, delete_file: bool)
 }
 
 #[tauri::command]
+pub async fn remove_tasks(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    delete_file: bool,
+) -> CmdResult<()> {
+    Ok(state.manager.remove_batch(ids, delete_file).await?)
+}
+
+#[tauri::command]
 pub async fn restore_task(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
     Ok(state.manager.restore_from_trash(id)?)
 }
@@ -98,13 +160,55 @@ pub async fn rename_task(state: State<'_, AppState>, id: i64, name: String) -> C
 }
 
 #[tauri::command]
+pub async fn verify_task_hash(
+    state: State<'_, AppState>,
+    id: i64,
+    algorithm: String,
+    expected: Option<String>,
+) -> CmdResult<HashVerifyResult> {
+    Ok(state
+        .manager
+        .verify_task_hash(id, &algorithm, expected.as_deref())
+        .await?)
+}
+
+#[tauri::command]
+pub async fn get_tool_status(state: State<'_, AppState>) -> CmdResult<ToolStatus> {
+    Ok(state.manager.tool_status().await)
+}
+
+#[tauri::command]
+pub async fn install_ytdlp(state: State<'_, AppState>) -> CmdResult<ToolStatus> {
+    Ok(state.manager.install_ytdlp().await?)
+}
+
+#[tauri::command]
+pub fn regenerate_bridge_token(state: State<'_, AppState>) -> CmdResult<String> {
+    // 前端 src/lib/api.ts 与设置页期望返回新令牌字符串
+    Ok(state.manager.regenerate_bridge_token()?.bridge_token)
+}
+
+#[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
     Ok(state.manager.settings()?)
 }
 
 #[tauri::command]
-pub fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdResult<Settings> {
-    Ok(state.manager.update_settings(settings)?)
+pub async fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdResult<Settings> {
+    let prev = state.manager.settings()?;
+    let next = state.manager.update_settings(settings)?;
+    if prev.bridge_enabled != next.bridge_enabled || prev.bridge_port != next.bridge_port {
+        let mut guard = state.bridge.lock().await;
+        BridgeHandle::restart(
+            &mut guard,
+            next.bridge_enabled,
+            next.bridge_port,
+            state.manager.clone(),
+            state.bridge_callback.clone(),
+        )
+        .await;
+    }
+    Ok(next)
 }
 
 /// 只允许打开/定位下载任务自身的文件,不接受前端传入的任意路径。

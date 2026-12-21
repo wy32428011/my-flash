@@ -12,6 +12,10 @@ pub enum EngineError {
     RangeNotSupported,
     #[error("连接提前中断")]
     UnexpectedEof,
+    #[error("连接超时无数据")]
+    Stalled,
+    #[error("服务器限流")]
+    RateLimited { retry_after_secs: Option<u64> },
     #[error("文件大小不一致: 期望 {expected}, 实际 {actual}")]
     SizeMismatch { expected: u64, actual: u64 },
     #[error("数据库错误: {0}")]
@@ -26,8 +30,17 @@ impl EngineError {
         match self {
             EngineError::Http(e) => !e.is_builder(),
             EngineError::Status(c) => *c >= 500 || *c == 408 || *c == 429,
-            EngineError::UnexpectedEof => true,
+            EngineError::UnexpectedEof | EngineError::Stalled | EngineError::RateLimited { .. } => {
+                true
+            }
             _ => false,
+        }
+    }
+
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            EngineError::RateLimited { retry_after_secs } => *retry_after_secs,
+            _ => None,
         }
     }
 }

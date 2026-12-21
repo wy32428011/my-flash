@@ -2,18 +2,30 @@ import { useEffect, useState } from "react";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { api, errorText, subscribe } from "../lib/api";
 import { isTorrentPath } from "../lib/format";
-import { clearLive, keepsLive, pushProgress, useTasks } from "../stores/tasks";
+import { applyTheme, clearLive, keepsLive, pushProgress, useTasks } from "../stores/tasks";
 import { ToastHost, toast } from "../components/toast";
 import { Sidebar } from "../components/sidebar";
 import { TopBar } from "../features/tasks/top-bar";
 import { TaskList } from "../features/tasks/task-list";
+import { TaskDetailDrawer } from "../features/tasks/task-detail-drawer";
 import { StatusBar } from "../components/status-bar";
 import { NewTaskDialog } from "../features/new-task/new-task-dialog";
 import { SettingsPage } from "../features/settings/settings-page";
 
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
 export function App() {
   const view = useTasks((s) => s.view);
+  const theme = useTasks((s) => s.settings?.theme ?? "system");
   const [fatal, setFatal] = useState<string | null>(null);
+
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
 
   useEffect(() => {
     const st = useTasks.getState();
@@ -35,14 +47,16 @@ export function App() {
           },
           link: (url) => useTasks.getState().openNewTask(url),
           torrentFile: (path) => useTasks.getState().openTorrents([path]),
+          bridgeNewTask: (ev) => useTasks.getState().openBridgeTask(ev),
         });
         if (cancelled) return un();
         off = un;
         const [tasks, settings] = await Promise.all([api.listTasks(), api.getSettings()]);
+        if (cancelled) return;
         st.setAll(tasks);
         st.setSettings(settings);
       } catch (e) {
-        setFatal(errorText(e));
+        if (!cancelled) setFatal(errorText(e));
       }
     })();
 
@@ -50,6 +64,31 @@ export function App() {
       cancelled = true;
       off?.();
     };
+  }, []);
+
+  // 全局快捷键：Ctrl/Cmd+N 新建任务；Escape 优先关闭详情抽屉或清除多选
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        useTasks.getState().openNewTask();
+        return;
+      }
+      if (e.key === "Escape") {
+        const st = useTasks.getState();
+        if (st.newTaskOpen || isEditableElement(e.target)) return;
+        if (st.detailTaskId !== null) {
+          e.preventDefault();
+          st.setDetailTaskId(null);
+        } else if (st.selectedIds.length > 0) {
+          e.preventDefault();
+          st.clearSelection();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
   // 拖拽 .torrent 文件到窗口:打开新建任务并预填种子
@@ -107,6 +146,7 @@ export function App() {
         )}
         <StatusBar />
       </div>
+      <TaskDetailDrawer />
       <NewTaskDialog />
       {dragging && (
         <div

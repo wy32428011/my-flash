@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -10,13 +11,17 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use super::category::{self, Category};
+use super::checksum::{self, HashAlgo, HashVerifyResult};
 use super::db::{self, Db, NewBtTask, NewTask, Settings, Task};
-use super::download::{self, DownloadSpec, Outcome, Progress};
+use super::download::{self, DownloadOptions, DownloadSpec, Outcome, Progress, Segment};
 use super::error::{EngineError, Result};
 use super::filename;
 use super::limiter::Limiter;
 use super::links::{self, LinkKind};
-use super::probe::{self, Probe};
+use super::media::{self, MediaInfo, MediaSpec, ToolStatus};
+use super::probe::{self, HttpHeaders, Probe};
+use super::stream::{self, StreamInfo, StreamSpec};
 use super::torrent::{self, Bt, BtConfig, TorrentInfo, TorrentSource};
 
 const MAGNET_VIA_BT: &str = "磁力链接请通过 BT 解析添加";
@@ -34,6 +39,10 @@ pub enum Event {
         up_speed: Option<u64>,
         /// BT 任务:累计已上传字节
         uploaded: Option<u64>,
+        /// HTTP 多段下载:各分段实时进度
+        segments: Vec<Segment>,
+        /// 当前活跃连接/线程数
+        active_threads: Option<u32>,
     },
     Updated(Task),
     Removed(i64),
@@ -48,6 +57,43 @@ pub struct NewItem {
     pub dir: Option<String>,
     pub file_name: Option<String>,
     pub connections: Option<u32>,
+    #[serde(default)]
+    pub headers: Option<HttpHeaders>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddStreamReq {
+    pub url: String,
+    pub variant_url: String,
+    #[serde(default)]
+    pub audio_url: Option<String>,
+    pub stream_type: String,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub connections: Option<u32>,
+    #[serde(default)]
+    pub headers: Option<HttpHeaders>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddMediaReq {
+    pub url: String,
+    pub format_id: String,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub connections: Option<u32>,
+    #[serde(default)]
+    pub headers: Option<HttpHeaders>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -58,6 +104,50 @@ pub struct AddTorrentReq {
     /// 空数组 = 全部文件
     #[serde(default)]
     pub files: Vec<usize>,
+}
+
+/// 敏感请求头仅驻留内存，绝不写入 SQLite、日志或前端响应。
+#[derive(Clone, Default)]
+struct SecretHeaders {
+    cookie: Option<String>,
+    authorization: Option<String>,
+}
+
+impl SecretHeaders {
+    fn from_http(h: &HttpHeaders) -> Option<Self> {
+        let cookie = clean_opt(h.cookie.as_deref());
+        let authorization = clean_opt(h.authorization.as_deref());
+        if cookie.is_none() && authorization.is_none() {
+            None
+        } else {
+            Some(Self {
+                cookie,
+                authorization,
+            })
+        }
+    }
+}
+
+/// 首次探测得到的重定向目标与 `X-Linked-Etag`，供下载启动及预签名 403 刷新使用。
+#[derive(Clone, Default)]
+struct ProbeHint {
+    resolved_url: Option<String>,
+    linked_etag: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamMeta {
+    stream_kind: String,
+    variant_url: String,
+    #[serde(default)]
+    audio_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaMeta {
+    format_id: String,
 }
 
 /// 任务一次运行的结局。
@@ -104,9 +194,13 @@ impl Drop for DoneGuard {
 
 pub struct Manager {
     db: Arc<Db>,
+    data_dir: PathBuf,
     emit: EmitFn,
     limiter: Arc<Limiter>,
     client: RwLock<Client>,
+    no_redirect_client: RwLock<Client>,
+    secret_headers: Mutex<HashMap<i64, SecretHeaders>>,
+    probe_hints: Mutex<HashMap<i64, ProbeHint>>,
     running: Mutex<HashMap<i64, ActiveTask>>,
     /// 做种中的 BT 任务,不占下载并发名额
     seeding: Mutex<HashMap<i64, ActiveTask>>,
@@ -128,6 +222,7 @@ impl Manager {
         default_dir: &str,
         bt_config: BtConfig,
     ) -> Result<Arc<Self>> {
+        let data_dir = bt_config.data_dir.clone();
         let mut settings = db.settings()?.unwrap_or_default();
         if settings.download_dir.trim().is_empty() {
             settings.download_dir = default_dir.to_string();
@@ -136,14 +231,20 @@ impl Manager {
         db.save_settings(&settings)?;
         let client =
             probe::build_client(Some(&settings.proxy)).or_else(|_| probe::build_client(None))?;
+        let no_redirect_client = probe::build_no_redirect_client(Some(&settings.proxy))
+            .or_else(|_| probe::build_no_redirect_client(None))?;
         let bt = Bt::new(bt_config);
         bt.set_proxy(&settings.proxy);
         bt.set_download_limit(settings.speed_limit_kb * 1024);
         Ok(Arc::new(Self {
             db,
+            data_dir,
             emit,
             limiter: Limiter::new(settings.speed_limit_kb * 1024),
             client: RwLock::new(client),
+            no_redirect_client: RwLock::new(no_redirect_client),
+            secret_headers: Mutex::new(HashMap::new()),
+            probe_hints: Mutex::new(HashMap::new()),
             running: Mutex::new(HashMap::new()),
             seeding: Mutex::new(HashMap::new()),
             bt,
@@ -152,21 +253,77 @@ impl Manager {
         }))
     }
 
-    fn client(&self) -> Client {
-        self.client.read().map(|c| c.clone()).unwrap_or_default()
+    fn no_redirect_client(&self) -> Result<Client> {
+        self.no_redirect_client
+            .read()
+            .map(|c| c.clone())
+            .map_err(|_| EngineError::Other("内部锁已损坏".into()))
+    }
+
+    fn store_secret_headers(&self, id: i64, headers: &HttpHeaders) {
+        if let Some(secret) = SecretHeaders::from_http(headers) {
+            if let Ok(mut map) = self.secret_headers.lock() {
+                map.insert(id, secret);
+            }
+        }
+    }
+
+    fn get_secret_headers(&self, id: i64) -> Option<SecretHeaders> {
+        self.secret_headers.lock().ok()?.get(&id).cloned()
+    }
+
+    fn store_probe_hint(&self, id: i64, hint: ProbeHint) {
+        if let Ok(mut map) = self.probe_hints.lock() {
+            map.insert(id, hint);
+        }
+    }
+
+    fn get_probe_hint(&self, id: i64) -> Option<ProbeHint> {
+        self.probe_hints.lock().ok()?.get(&id).cloned()
+    }
+
+    fn clear_ephemeral(&self, id: i64) {
+        if let Ok(mut map) = self.secret_headers.lock() {
+            map.remove(&id);
+        }
+        if let Ok(mut map) = self.probe_hints.lock() {
+            map.remove(&id);
+        }
     }
 
     pub fn settings(&self) -> Result<Settings> {
         Ok(self.db.settings()?.unwrap_or_default())
     }
 
-    pub fn update_settings(&self, s: Settings) -> Result<Settings> {
+    pub fn update_settings(&self, mut s: Settings) -> Result<Settings> {
+        let mirror = s.hf_mirror.trim();
+        if !mirror.is_empty() {
+            let ok = url::Url::parse(mirror)
+                .ok()
+                .is_some_and(|u| u.scheme() == "https" && u.host_str().is_some());
+            if !ok {
+                return Err(EngineError::Other(
+                    "HuggingFace 镜像地址必须使用 https://".into(),
+                ));
+            }
+        }
+        if s.bridge_token.trim().is_empty() {
+            if let Some(prev) = self.db.settings()? {
+                if !prev.bridge_token.trim().is_empty() {
+                    s.bridge_token = prev.bridge_token;
+                }
+            }
+        }
         let s = s.normalized();
         // 先构建客户端:代理地址非法时直接报错,不保存
         let client = probe::build_client(Some(&s.proxy))?;
+        let no_redirect_client = probe::build_no_redirect_client(Some(&s.proxy))?;
         self.db.save_settings(&s)?;
         if let Ok(mut c) = self.client.write() {
             *c = client;
+        }
+        if let Ok(mut c) = self.no_redirect_client.write() {
+            *c = no_redirect_client;
         }
         self.limiter.set_rate(s.speed_limit_kb * 1024);
         self.bt.set_proxy(&s.proxy);
@@ -180,8 +337,17 @@ impl Manager {
 
     /// 探测 http/https(含 thunder 解出的 http 链接)。
     pub async fn probe(&self, url: &str) -> Result<Probe> {
+        self.probe_with_headers(url, HttpHeaders::default()).await
+    }
+
+    /// 带可选请求头探测 http/https（使用不自动重定向客户端防止敏感头跨主机泄露）。
+    pub async fn probe_with_headers(&self, url: &str, headers: HttpHeaders) -> Result<Probe> {
+        let settings = self.settings()?;
         match links::normalize_link(url)? {
-            LinkKind::Http(u) => probe::probe(&self.client(), &u).await,
+            LinkKind::Http(u) => {
+                let client = self.no_redirect_client()?;
+                probe::probe_with_headers(&client, &u, &headers, &settings.hf_mirror).await
+            }
             LinkKind::Magnet(_) => Err(EngineError::Other(MAGNET_VIA_BT.into())),
         }
     }
@@ -228,26 +394,51 @@ impl Manager {
             LinkKind::Http(u) => u,
             LinkKind::Magnet(_) => return Err(EngineError::Other(MAGNET_VIA_BT.into())),
         };
-        let info = probe::probe(&self.client(), &url).await?;
-        let (dir, dir_path) = resolve_dir(item.dir, &settings).await?;
+        let headers = item.headers.unwrap_or_default();
+        let client = self.no_redirect_client()?;
+        let info = probe::probe_with_headers(&client, &url, &headers, &settings.hf_mirror).await?;
+        let (dir, dir_path) = resolve_dir_for(item.dir, &settings, Some(info.category)).await?;
         let wanted = item
             .file_name
             .filter(|n| !n.trim().is_empty())
             .map(|n| filename::sanitize(&n))
             .unwrap_or_else(|| info.file_name.clone());
         let name = self.pick_name(&dir_path, &dir, &wanted)?;
-        let task = self.db.insert(&NewTask {
-            url: info.url,
-            file_name: name,
-            dir,
-            size: info.size,
-            etag: info.etag,
-            accept_ranges: info.accept_ranges,
-            connections: item
-                .connections
-                .unwrap_or(settings.connections)
-                .clamp(1, 32),
-        })?;
+        let referer = clean_opt(headers.referer.as_deref());
+        let user_agent = clean_opt(headers.user_agent.as_deref());
+        let expected_sha256 = clean_opt(item.expected_sha256.as_deref()).or_else(|| {
+            info.linked_etag
+                .as_deref()
+                .filter(|e| is_sha256_hex(e))
+                .map(|e| e.to_ascii_lowercase())
+        });
+        let connections = item
+            .connections
+            .unwrap_or(settings.connections)
+            .clamp(1, 64);
+        let task = self.db.insert_http_ext(
+            &NewTask {
+                url: info.url,
+                file_name: name,
+                dir,
+                size: info.size,
+                etag: info.etag,
+                accept_ranges: info.accept_ranges,
+                connections,
+            },
+            info.category.as_str(),
+            referer.as_deref(),
+            user_agent.as_deref(),
+            expected_sha256.as_deref(),
+        )?;
+        self.store_secret_headers(task.id, &headers);
+        self.store_probe_hint(
+            task.id,
+            ProbeHint {
+                resolved_url: Some(info.resolved_url),
+                linked_etag: info.linked_etag,
+            },
+        );
         (self.emit)(Event::Updated(task.clone()));
         Ok(task)
     }
@@ -400,16 +591,19 @@ impl Manager {
     }
 
     fn remove_task_files(&self, t: &Task) {
-        if !t.is_bt() {
-            remove_files(t);
+        if t.is_bt() {
+            match self.db.torrent_bytes(t.id) {
+                Ok(Some(b)) => match torrent::parse_torrent(&b) {
+                    Ok(p) => torrent::remove_task_files(Path::new(&t.dir), &t.file_name, &p),
+                    Err(e) => tracing::warn!("任务 {} 种子数据无效,未删除文件: {e}", t.id),
+                },
+                _ => tracing::warn!("任务 {} 缺少种子数据,未删除文件", t.id),
+            }
             return;
         }
-        match self.db.torrent_bytes(t.id) {
-            Ok(Some(b)) => match torrent::parse_torrent(&b) {
-                Ok(p) => torrent::remove_task_files(Path::new(&t.dir), &t.file_name, &p),
-                Err(e) => tracing::warn!("任务 {} 种子数据无效,未删除文件: {e}", t.id),
-            },
-            _ => tracing::warn!("任务 {} 缺少种子数据,未删除文件", t.id),
+        remove_files(t);
+        if t.kind == db::KIND_HLS {
+            stream::cleanup_temp(&Path::new(&t.dir).join(&t.file_name));
         }
     }
 
@@ -430,6 +624,13 @@ impl Manager {
         Ok(())
     }
 
+    pub fn pause_batch(&self, ids: Vec<i64>) -> Result<()> {
+        for id in ids {
+            self.pause(id)?;
+        }
+        Ok(())
+    }
+
     pub fn pause_all(&self) -> Result<()> {
         for t in self.db.list()? {
             if !t.trashed && (t.status == db::QUEUED || t.status == db::DOWNLOADING) {
@@ -445,6 +646,26 @@ impl Manager {
         };
         if t.status == db::PAUSED || t.status == db::ERROR {
             self.set_and_emit(id, db::QUEUED, None)?;
+            self.schedule();
+        }
+        Ok(())
+    }
+
+    pub fn resume_batch(self: &Arc<Self>, ids: Vec<i64>) -> Result<()> {
+        let mut changed = false;
+        for id in ids {
+            let Some(t) = self.db.get(id)? else {
+                continue;
+            };
+            if !t.trashed && (t.status == db::PAUSED || t.status == db::ERROR) {
+                self.db.set_status(id, db::QUEUED, None)?;
+                if let Some(updated) = self.db.get(id)? {
+                    (self.emit)(Event::Updated(updated));
+                }
+                changed = true;
+            }
+        }
+        if changed {
             self.schedule();
         }
         Ok(())
@@ -487,10 +708,13 @@ impl Manager {
                 self.remove_task_files(&t);
             } else if !t.is_bt() {
                 // 保留已完成文件,但未完成的临时文件没有意义
-                let _ = std::fs::remove_file(download::part_path(
-                    &Path::new(&t.dir).join(&t.file_name),
-                ));
+                let dest = Path::new(&t.dir).join(&t.file_name);
+                let _ = std::fs::remove_file(download::part_path(&dest));
+                if t.kind == db::KIND_HLS {
+                    stream::cleanup_temp(&dest);
+                }
             }
+            self.clear_ephemeral(id);
             self.db.delete(id)?;
             (self.emit)(Event::Removed(id));
         } else {
@@ -503,6 +727,211 @@ impl Manager {
             }
         }
         Ok(())
+    }
+
+    pub async fn remove_batch(self: &Arc<Self>, ids: Vec<i64>, delete_file: bool) -> Result<()> {
+        for id in ids {
+            self.remove(id, delete_file).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn verify_task_hash(
+        &self,
+        id: i64,
+        algorithm: &str,
+        expected: Option<&str>,
+    ) -> Result<HashVerifyResult> {
+        let algo = HashAlgo::from_str(algorithm)?;
+        let task = self
+            .db
+            .get(id)?
+            .ok_or_else(|| EngineError::Other("任务不存在".into()))?;
+        if task.is_bt() {
+            return Err(EngineError::Other("BT 任务暂不支持单文件哈希校验".into()));
+        }
+        if task.status != db::COMPLETED {
+            return Err(EngineError::Other("仅支持校验已完成的任务".into()));
+        }
+        let path = Path::new(&task.dir).join(&task.file_name);
+        if !path.is_file() {
+            return Err(EngineError::Other("文件不存在,可能已被移动或删除".into()));
+        }
+        let exp_owned = clean_opt(expected).or_else(|| {
+            if algo == HashAlgo::Sha256 {
+                task.expected_sha256.clone()
+            } else {
+                None
+            }
+        });
+        checksum::verify_file(&path, algo, exp_owned.as_deref()).await
+    }
+
+    pub async fn inspect_stream(
+        &self,
+        url: &str,
+        headers: Option<HttpHeaders>,
+    ) -> Result<StreamInfo> {
+        let url = match links::normalize_link(url)? {
+            LinkKind::Http(u) => u,
+            LinkKind::Magnet(_) => return Err(EngineError::Other(MAGNET_VIA_BT.into())),
+        };
+        let client = self.no_redirect_client()?;
+        stream::inspect_stream(&client, &url, &headers.unwrap_or_default()).await
+    }
+
+    pub async fn add_stream(self: &Arc<Self>, req: AddStreamReq) -> Result<Task> {
+        let url = match links::normalize_link(&req.url)? {
+            LinkKind::Http(u) => u,
+            LinkKind::Magnet(_) => return Err(EngineError::Other(MAGNET_VIA_BT.into())),
+        };
+        let variant_url = match links::normalize_link(&req.variant_url)? {
+            LinkKind::Http(u) => u,
+            LinkKind::Magnet(_) => return Err(EngineError::Other("无效的流媒体变体链接".into())),
+        };
+        let audio_url = match clean_opt(req.audio_url.as_deref()) {
+            Some(raw) => match links::normalize_link(&raw)? {
+                LinkKind::Http(u) => Some(u),
+                LinkKind::Magnet(_) => return Err(EngineError::Other("无效的音轨链接".into())),
+            },
+            None => None,
+        };
+        let stream_kind = match req.stream_type.trim().to_ascii_lowercase().as_str() {
+            "hls" => "hls".to_string(),
+            "dash" => "dash".to_string(),
+            other => return Err(EngineError::Other(format!("不支持的流类型: {other}"))),
+        };
+
+        let settings = self.settings()?;
+        let (dir, dir_path) = resolve_dir_for(req.dir, &settings, Some(Category::Video)).await?;
+        let wanted = stream_file_name(&url, req.file_name.as_deref());
+        let name = self.pick_name(&dir_path, &dir, &wanted)?;
+        let headers = req.headers.unwrap_or_default();
+        let referer = clean_opt(headers.referer.as_deref());
+        let user_agent = clean_opt(headers.user_agent.as_deref());
+        let meta = serde_json::to_string(&StreamMeta {
+            stream_kind,
+            variant_url,
+            audio_url,
+        })
+        .map_err(|e| EngineError::Other(e.to_string()))?;
+        let connections = req.connections.unwrap_or(settings.connections).clamp(1, 64);
+
+        let task = self.db.insert_special(
+            db::KIND_HLS,
+            &url,
+            &name,
+            &dir,
+            None,
+            Category::Video.as_str(),
+            referer.as_deref(),
+            user_agent.as_deref(),
+            &meta,
+            connections,
+        )?;
+        self.store_secret_headers(task.id, &headers);
+        (self.emit)(Event::Updated(task.clone()));
+        self.schedule();
+        Ok(task)
+    }
+
+    pub async fn inspect_media(
+        &self,
+        url: &str,
+        headers: Option<HttpHeaders>,
+    ) -> Result<MediaInfo> {
+        let url = match links::normalize_link(url)? {
+            LinkKind::Http(u) => u,
+            LinkKind::Magnet(_) => return Err(EngineError::Other(MAGNET_VIA_BT.into())),
+        };
+        let settings = self.settings()?;
+        let tools =
+            media::detect_tools(&self.data_dir, &settings.ytdlp_path, &settings.ffmpeg_path).await;
+        media::inspect_media(&url, &headers.unwrap_or_default(), &settings.proxy, &tools).await
+    }
+
+    pub async fn add_media(self: &Arc<Self>, req: AddMediaReq) -> Result<Task> {
+        let url = match links::normalize_link(&req.url)? {
+            LinkKind::Http(u) => u,
+            LinkKind::Magnet(_) => return Err(EngineError::Other(MAGNET_VIA_BT.into())),
+        };
+        let format_id = {
+            let trimmed = req.format_id.trim();
+            if trimmed.starts_with('-') {
+                return Err(EngineError::Other("format_id 不得以 '-' 开头".into()));
+            }
+            if trimmed.is_empty() {
+                "best".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let requested_name = clean_opt(req.file_name.as_deref()).map(|n| filename::sanitize(&n));
+        let cat = if format_id == "bestaudio"
+            || requested_name
+                .as_deref()
+                .is_some_and(|n| category::classify(n) == Category::Audio)
+        {
+            Category::Audio
+        } else {
+            Category::Video
+        };
+        let wanted = requested_name.unwrap_or_else(|| {
+            if cat == Category::Audio {
+                "audio.m4a".to_string()
+            } else {
+                "video.mp4".to_string()
+            }
+        });
+
+        let settings = self.settings()?;
+        let (dir, dir_path) = resolve_dir_for(req.dir, &settings, Some(cat)).await?;
+        let name = self.pick_name(&dir_path, &dir, &wanted)?;
+        let headers = req.headers.unwrap_or_default();
+        let referer = clean_opt(headers.referer.as_deref());
+        let user_agent = clean_opt(headers.user_agent.as_deref());
+        let meta = serde_json::to_string(&MediaMeta { format_id })
+            .map_err(|e| EngineError::Other(e.to_string()))?;
+        let connections = req.connections.unwrap_or(settings.connections).clamp(1, 64);
+
+        let task = self.db.insert_special(
+            db::KIND_VIDEO,
+            &url,
+            &name,
+            &dir,
+            None,
+            cat.as_str(),
+            referer.as_deref(),
+            user_agent.as_deref(),
+            &meta,
+            connections,
+        )?;
+        self.store_secret_headers(task.id, &headers);
+        (self.emit)(Event::Updated(task.clone()));
+        self.schedule();
+        Ok(task)
+    }
+
+    pub async fn tool_status(&self) -> ToolStatus {
+        let s = self.settings().unwrap_or_default();
+        media::detect_tools(&self.data_dir, &s.ytdlp_path, &s.ffmpeg_path).await
+    }
+
+    pub async fn install_ytdlp(&self) -> Result<ToolStatus> {
+        let client = self.no_redirect_client()?;
+        media::install_ytdlp(&client, &self.data_dir).await
+    }
+
+    pub fn regenerate_bridge_token(&self) -> Result<Settings> {
+        let mut s = self.settings()?;
+        let token = db::generate_bridge_token();
+        if token.is_empty() {
+            return Err(EngineError::Other("生成随机桥接令牌失败".into()));
+        }
+        s.bridge_token = token;
+        let s = s.normalized();
+        self.db.save_settings(&s)?;
+        Ok(s)
     }
 
     pub fn restore_from_trash(&self, id: i64) -> Result<()> {
@@ -650,11 +1079,18 @@ impl Manager {
         done_tx: tokio::sync::watch::Sender<bool>,
     ) {
         let done_guard = DoneGuard(done_tx);
-        let is_bt = matches!(self.db.get(id), Ok(Some(t)) if t.is_bt());
-        let result = if is_bt {
-            self.run_bt(id, &cancel).await
-        } else {
-            self.run_inner(id, &cancel).await.map(RunEnd::from)
+        let kind = self
+            .db
+            .get(id)
+            .ok()
+            .flatten()
+            .map(|t| t.kind)
+            .unwrap_or_else(|| db::KIND_HTTP.to_string());
+        let result = match kind.as_str() {
+            db::KIND_BT => self.run_bt(id, &cancel).await,
+            db::KIND_HLS => self.run_stream(id, &cancel).await.map(RunEnd::from),
+            db::KIND_VIDEO => self.run_media(id, &cancel).await.map(RunEnd::from),
+            _ => self.run_inner(id, &cancel).await.map(RunEnd::from),
         };
         let shutting = self.shutting_down.load(Ordering::SeqCst);
         let end = match result {
@@ -688,6 +1124,17 @@ impl Manager {
             .ok_or_else(|| EngineError::Other("任务不存在".into()))?;
         self.set_and_emit(id, db::DOWNLOADING, None)?;
 
+        let settings = self.settings()?;
+        let secret = self.get_secret_headers(id);
+        let hint = self.get_probe_hint(id);
+        let headers = merge_headers(&task, secret);
+        let opts = DownloadOptions {
+            resolved_url: hint.as_ref().and_then(|h| h.resolved_url.clone()),
+            headers,
+            linked_etag: hint.as_ref().and_then(|h| h.linked_etag.clone()),
+            hf_mirror: settings.hf_mirror,
+        };
+
         let spec = DownloadSpec {
             url: task.url.clone(),
             dest: Path::new(&task.dir).join(&task.file_name),
@@ -712,6 +1159,8 @@ impl Manager {
                     peers: None,
                     up_speed: None,
                     uploaded: None,
+                    segments: p.segments.clone(),
+                    active_threads: Some(p.active_threads),
                 });
                 if let Ok(mut last) = last_persist.lock() {
                     if last.elapsed() >= Duration::from_secs(1) {
@@ -725,23 +1174,189 @@ impl Manager {
             })
         };
 
-        let res = download::run(
-            &self.client(),
+        let client = self.no_redirect_client()?;
+        let res = download::run_with_options(
+            &client,
             spec,
+            opts,
             self.limiter.clone(),
             cancel.clone(),
             cb,
         )
         .await;
 
-        // 无论结果如何,都保存最后一次进度,保证下次可从此处续传
+        // 无论结果如何,都保存最后一次进度,保证下次可从此处续传;仅完成时清理内存态敏感头与探测缓存
         let last = latest.lock().ok().and_then(|mut l| l.take());
-        if let Some(p) = last {
-            if !matches!(res, Ok(Outcome::Completed { .. })) {
-                self.db.save_progress(id, p.downloaded, &p.segments)?;
-            }
+        if matches!(res, Ok(Outcome::Completed { .. })) {
+            self.clear_ephemeral(id);
+        } else if let Some(p) = last {
+            self.db.save_progress(id, p.downloaded, &p.segments)?;
         }
         res
+    }
+
+    async fn run_stream(&self, id: i64, cancel: &CancellationToken) -> Result<Outcome> {
+        let task = self
+            .db
+            .get(id)?
+            .ok_or_else(|| EngineError::Other("任务不存在".into()))?;
+        self.set_and_emit(id, db::DOWNLOADING, None)?;
+
+        let meta_raw = task
+            .stream_meta
+            .as_deref()
+            .ok_or_else(|| EngineError::Other("流媒体任务元数据缺失".into()))?;
+        let meta: StreamMeta = serde_json::from_str(meta_raw)
+            .map_err(|e| EngineError::Other(format!("流媒体任务元数据无效: {e}")))?;
+
+        let settings = self.settings()?;
+        let tools =
+            media::detect_tools(&self.data_dir, &settings.ytdlp_path, &settings.ffmpeg_path).await;
+        let headers = merge_headers(&task, self.get_secret_headers(id));
+        let spec = StreamSpec {
+            url: task.url.clone(),
+            variant_url: meta.variant_url,
+            audio_url: meta.audio_url,
+            stream_type: meta.stream_kind,
+            dest: Path::new(&task.dir).join(&task.file_name),
+            connections: task.connections as usize,
+            headers,
+            ffmpeg_path: tools.ffmpeg_path.map(PathBuf::from),
+        };
+
+        let latest: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let last_persist = Arc::new(Mutex::new(Instant::now()));
+        let cb = {
+            let latest = latest.clone();
+            let db = self.db.clone();
+            let emit = self.emit.clone();
+            Arc::new(move |p: Progress| {
+                emit(Event::Progress {
+                    id,
+                    downloaded: p.downloaded,
+                    speed: p.speed,
+                    peers: None,
+                    up_speed: None,
+                    uploaded: None,
+                    segments: Vec::new(),
+                    active_threads: Some(p.active_threads),
+                });
+                if let Ok(mut last) = last_persist.lock() {
+                    if last.elapsed() >= Duration::from_secs(1) {
+                        let _ = db.save_downloaded(id, p.downloaded);
+                        *last = Instant::now();
+                    }
+                }
+                if let Ok(mut l) = latest.lock() {
+                    *l = Some(p.downloaded);
+                }
+            })
+        };
+
+        let client = self.no_redirect_client()?;
+        let res = stream::run_stream(&client, spec, self.limiter.clone(), cancel.clone(), cb).await;
+
+        let last = latest.lock().ok().and_then(|mut l| l.take());
+        if matches!(res, Ok(Outcome::Completed { .. })) {
+            self.clear_ephemeral(id);
+        } else if let Some(dl) = last {
+            self.db.save_downloaded(id, dl)?;
+        }
+        res
+    }
+
+    async fn run_media(&self, id: i64, cancel: &CancellationToken) -> Result<Outcome> {
+        let task = self
+            .db
+            .get(id)?
+            .ok_or_else(|| EngineError::Other("任务不存在".into()))?;
+        self.set_and_emit(id, db::DOWNLOADING, None)?;
+
+        let meta_raw = task
+            .stream_meta
+            .as_deref()
+            .ok_or_else(|| EngineError::Other("视频任务元数据缺失".into()))?;
+        let meta: MediaMeta = serde_json::from_str(meta_raw)
+            .map_err(|e| EngineError::Other(format!("视频任务元数据无效: {e}")))?;
+
+        let settings = self.settings()?;
+        let tools =
+            media::detect_tools(&self.data_dir, &settings.ytdlp_path, &settings.ffmpeg_path).await;
+        let headers = merge_headers(&task, self.get_secret_headers(id));
+        let dest_dir = PathBuf::from(&task.dir);
+        let spec = MediaSpec {
+            url: task.url.clone(),
+            format_id: meta.format_id,
+            dest_dir: dest_dir.clone(),
+            file_name: task.file_name.clone(),
+            headers,
+        };
+
+        let latest: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let last_persist = Arc::new(Mutex::new(Instant::now()));
+        let cb = {
+            let latest = latest.clone();
+            let db = self.db.clone();
+            let emit = self.emit.clone();
+            Arc::new(move |p: Progress| {
+                emit(Event::Progress {
+                    id,
+                    downloaded: p.downloaded,
+                    speed: p.speed,
+                    peers: None,
+                    up_speed: None,
+                    uploaded: None,
+                    segments: Vec::new(),
+                    active_threads: Some(p.active_threads),
+                });
+                if let Ok(mut last) = last_persist.lock() {
+                    if last.elapsed() >= Duration::from_secs(1) {
+                        let _ = db.save_downloaded(id, p.downloaded);
+                        *last = Instant::now();
+                    }
+                }
+                if let Ok(mut l) = latest.lock() {
+                    *l = Some(p.downloaded);
+                }
+            })
+        };
+
+        let res = media::run_media(
+            spec,
+            &settings.proxy,
+            settings.speed_limit_kb,
+            &tools,
+            cancel.clone(),
+            cb,
+        )
+        .await;
+
+        let last = latest.lock().ok().and_then(|mut l| l.take());
+        match res {
+            Ok((Outcome::Completed { total }, actual_path)) => {
+                if actual_path.parent() == Some(dest_dir.as_path()) {
+                    if let Some(actual_name) = actual_path.file_name().and_then(|n| n.to_str()) {
+                        if !actual_name.is_empty() && actual_name != task.file_name {
+                            let _ = self.db.set_file_name(id, actual_name);
+                        }
+                    }
+                }
+                self.clear_ephemeral(id);
+                Ok(Outcome::Completed { total })
+            }
+            Ok((outcome, _)) => {
+                if let Some(dl) = last {
+                    self.db.save_downloaded(id, dl)?;
+                }
+                Ok(outcome)
+            }
+            Err(e) => {
+                if let Some(dl) = last {
+                    let _ = self.db.save_downloaded(id, dl);
+                }
+                Err(e)
+            }
+        }
     }
 }
 
@@ -807,6 +1422,8 @@ impl Manager {
                     peers: Some(s.peers),
                     up_speed: Some(s.up_speed),
                     uploaded: Some(uploaded),
+                    segments: Vec::new(),
+                    active_threads: None,
                 });
                 if last_persist.elapsed() >= Duration::from_secs(1) {
                     if !seeding && s.progress_valid {
@@ -860,16 +1477,74 @@ impl Manager {
     }
 }
 
+fn clean_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn merge_headers(task: &Task, secret: Option<SecretHeaders>) -> HttpHeaders {
+    HttpHeaders {
+        referer: task.referer.clone(),
+        user_agent: task.user_agent.clone(),
+        cookie: secret.as_ref().and_then(|s| s.cookie.clone()),
+        authorization: secret.as_ref().and_then(|s| s.authorization.clone()),
+    }
+}
+
+fn stream_file_name(url: &str, requested: Option<&str>) -> String {
+    if let Some(name) = clean_opt(requested) {
+        return filename::sanitize(&name);
+    }
+    let from_url = url::Url::parse(url)
+        .ok()
+        .and_then(|u| filename::from_url(&u))
+        .unwrap_or_else(|| "stream.mp4".to_string());
+    let lower = from_url.to_ascii_lowercase();
+    let replaced = if let Some(stem) = lower
+        .strip_suffix(".m3u8")
+        .or_else(|| lower.strip_suffix(".mpd"))
+    {
+        let keep_len = stem.len();
+        let orig_stem = from_url.get(..keep_len).unwrap_or("stream");
+        format!("{orig_stem}.mp4")
+    } else if Path::new(&from_url).extension().is_none() {
+        format!("{from_url}.mp4")
+    } else {
+        from_url
+    };
+    filename::sanitize(&replaced)
+}
+
 async fn resolve_dir(dir: Option<String>, settings: &Settings) -> Result<(String, PathBuf)> {
-    let dir = dir
-        .filter(|d| !d.trim().is_empty())
-        .unwrap_or_else(|| settings.download_dir.clone());
-    let dir_path = PathBuf::from(&dir);
+    resolve_dir_for(dir, settings, None).await
+}
+
+async fn resolve_dir_for(
+    dir: Option<String>,
+    settings: &Settings,
+    auto_cat: Option<Category>,
+) -> Result<(String, PathBuf)> {
+    let explicit = dir.filter(|d| !d.trim().is_empty());
+    let dir_path = match explicit {
+        Some(d) => PathBuf::from(d),
+        None => {
+            let mut base = PathBuf::from(&settings.download_dir);
+            if let Some(cat) = auto_cat.filter(|_| settings.auto_categorize) {
+                base.push(cat.subdir_name());
+            }
+            base
+        }
+    };
     if !dir_path.is_absolute() {
         return Err(EngineError::Other("保存目录必须是绝对路径".into()));
     }
     tokio::fs::create_dir_all(&dir_path).await?;
-    Ok((dir, dir_path))
+    Ok((dir_path.to_string_lossy().to_string(), dir_path))
 }
 
 fn remove_files(t: &Task) {

@@ -1,7 +1,9 @@
 pub mod commands;
 pub mod engine;
+pub mod services;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +15,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use commands::AppState;
 use engine::db::Db;
 use engine::manager::{Event, Manager as TaskManager};
+use services::bridge::{BridgeCallback, BridgeHandle};
 
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -110,6 +113,7 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let db = Arc::new(Db::open(&data_dir.join("my-flash.db"))?);
+            let db_for_emit = db.clone();
             let default_dir = app
                 .path()
                 .download_dir()
@@ -129,6 +133,8 @@ pub fn run() {
                     peers,
                     up_speed,
                     uploaded,
+                    segments,
+                    active_threads,
                 } => {
                     let mut payload =
                         serde_json::json!({ "id": id, "downloaded": downloaded, "speed": speed });
@@ -140,6 +146,14 @@ pub fn run() {
                     }
                     if let Some(up) = uploaded {
                         payload["uploaded"] = up.into();
+                    }
+                    if !segments.is_empty() {
+                        if let Ok(segs) = serde_json::to_value(&segments) {
+                            payload["segments"] = segs;
+                        }
+                    }
+                    if let Some(t) = active_threads {
+                        payload["activeThreads"] = t.into();
                     }
                     let _ = handle.emit("task-progress", payload);
                 }
@@ -160,6 +174,22 @@ pub fn run() {
                             .title("下载完成")
                             .body(name)
                             .show();
+                        let open_folder = db_for_emit
+                            .settings()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|s| s.after_complete == "open_folder");
+                        if open_folder && !t.trashed {
+                            use tauri_plugin_opener::OpenerExt;
+                            let path = Path::new(&t.dir).join(&t.file_name);
+                            if path.exists() {
+                                let _ = handle.opener().reveal_item_in_dir(&path);
+                            } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+                                let _ = handle
+                                    .opener()
+                                    .open_path(parent.to_string_lossy(), None::<&str>);
+                            }
+                        }
                     }
                 }
                 Event::Removed(id) => {
@@ -171,12 +201,36 @@ pub fn run() {
             });
 
             let manager = TaskManager::new(db, emit, &default_dir, &data_dir)?;
+            let init_settings = manager.settings()?;
+            let bridge_app = app.handle().clone();
+            let bridge_callback: BridgeCallback = Arc::new(move |ev| {
+                show_main(&bridge_app);
+                let _ = bridge_app.emit("bridge-new-task", ev);
+            });
+            let bridge_slot = Arc::new(tokio::sync::Mutex::new(None));
+
             app.manage(AppState {
                 manager: manager.clone(),
+                bridge: bridge_slot.clone(),
+                bridge_callback: bridge_callback.clone(),
             });
+
             // setup 不在 tokio 运行时内,调度器要 spawn 任务,必须先进入 tauri 的运行时
-            let _guard = tauri::async_runtime::handle().inner().enter();
-            manager.restore()?;
+            {
+                let _guard = tauri::async_runtime::handle().inner().enter();
+                manager.restore()?;
+            }
+
+            if init_settings.bridge_enabled {
+                let m = manager.clone();
+                let cb = bridge_callback;
+                let slot = bridge_slot;
+                let port = init_settings.bridge_port;
+                tauri::async_runtime::block_on(async move {
+                    let mut guard = slot.lock().await;
+                    BridgeHandle::restart(&mut guard, true, port, m, cb).await;
+                });
+            }
 
             setup_tray(app.handle())?;
             watch_clipboard(app.handle().clone(), manager);
@@ -202,14 +256,25 @@ pub fn run() {
             commands::add_tasks,
             commands::inspect_torrent,
             commands::add_torrent,
+            commands::inspect_stream,
+            commands::add_stream,
+            commands::inspect_media,
+            commands::add_media,
             commands::pause_task,
+            commands::pause_tasks,
             commands::resume_task,
+            commands::resume_tasks,
             commands::pause_all,
             commands::resume_all,
             commands::redownload_task,
             commands::remove_task,
+            commands::remove_tasks,
             commands::restore_task,
             commands::rename_task,
+            commands::verify_task_hash,
+            commands::get_tool_status,
+            commands::install_ytdlp,
+            commands::regenerate_bridge_token,
             commands::get_settings,
             commands::save_settings,
             commands::open_task_file,
@@ -220,10 +285,16 @@ pub fn run() {
 
     app.run(|handle, event| {
         if let RunEvent::ExitRequested { .. } = event {
-            // 退出前暂停所有任务并落盘,下次启动自动恢复
+            // 退出前优雅关闭桥接服务并暂停所有任务落盘,下次启动自动恢复
             if let Some(state) = handle.try_state::<AppState>() {
                 let m = state.manager.clone();
-                tauri::async_runtime::block_on(async move { m.shutdown().await });
+                let b = state.bridge.clone();
+                tauri::async_runtime::block_on(async move {
+                    if let Some(bh) = b.lock().await.take() {
+                        bh.stop().await;
+                    }
+                    m.shutdown().await;
+                });
             }
         }
     });

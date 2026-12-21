@@ -4,13 +4,12 @@
 use std::collections::VecDeque;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use reqwest::header::RANGE;
-use reqwest::Client;
+use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -19,16 +18,21 @@ use tokio_util::sync::CancellationToken;
 
 use super::error::{EngineError, Result};
 use super::limiter::Limiter;
-use super::probe;
+use super::links;
+use super::probe::{self, HttpHeaders};
 
 const MIN_SEGMENT: u64 = 1 << 20;
-const MAX_CONNECTIONS: usize = 32;
+const MAX_CONNECTIONS: usize = 64;
 const WRITE_BUF: usize = 256 * 1024;
+const LARGE_FILE_THRESHOLD: u64 = 1 << 30;
+const LARGE_WRITE_BUF: usize = 1 << 20;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(300);
 const MAX_RETRIES: u32 = 6;
 /// 剩余量不少于该值的段才会被拆分给空闲连接
-const MIN_STEAL: u64 = 2 << 20;
+const MIN_STEAL: u64 = 512 << 10;
 const SPEED_WINDOW: Duration = Duration::from_secs(4);
+const STALL_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_REFRESH: u64 = 8;
 
 /// 闭区间 `[start, end]`,`downloaded` 为该段已落盘字节数。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,6 +67,14 @@ pub struct DownloadSpec {
     pub segments: Vec<Segment>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DownloadOptions {
+    pub resolved_url: Option<String>,
+    pub headers: HttpHeaders,
+    pub linked_etag: Option<String>,
+    pub hf_mirror: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Progress {
     pub downloaded: u64,
@@ -71,6 +83,7 @@ pub struct Progress {
     pub segments: Vec<Segment>,
     /// 因服务器内容变化而丢弃了旧进度时为 true(仅在首次回调中有意义)
     pub restarted: bool,
+    pub active_threads: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -85,6 +98,14 @@ pub fn part_path(dest: &Path) -> PathBuf {
     let mut s = dest.as_os_str().to_owned();
     s.push(".part");
     PathBuf::from(s)
+}
+
+fn write_buf_size(size: Option<u64>) -> usize {
+    if size.is_some_and(|sz| sz >= LARGE_FILE_THRESHOLD) {
+        LARGE_WRITE_BUF
+    } else {
+        WRITE_BUF
+    }
 }
 
 pub fn split_segments(size: u64, connections: usize) -> Vec<Segment> {
@@ -118,7 +139,10 @@ fn segments_valid(segs: &[Segment], size: u64) -> bool {
         if s.start != expect || s.end < s.start || s.downloaded > s.len() {
             return false;
         }
-        expect = s.end + 1;
+        let Some(next) = s.end.checked_add(1) else {
+            return false;
+        };
+        expect = next;
     }
     expect == size
 }
@@ -154,10 +178,15 @@ impl Seg {
 
 struct Shared {
     segs: Mutex<Vec<Arc<Seg>>>,
+    active_url: RwLock<String>,
+    url_generation: AtomicU64,
+    refresh_lock: tokio::sync::Mutex<()>,
+    refresh_count: AtomicU64,
+    active_threads: AtomicU32,
 }
 
 impl Shared {
-    fn from(segments: &[Segment]) -> Self {
+    fn from(segments: &[Segment], initial_url: String) -> Self {
         Self {
             segs: Mutex::new(
                 segments
@@ -165,7 +194,18 @@ impl Shared {
                     .map(|s| Seg::new(s.start, s.end, s.downloaded))
                     .collect(),
             ),
+            active_url: RwLock::new(initial_url),
+            url_generation: AtomicU64::new(0),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            refresh_count: AtomicU64::new(0),
+            active_threads: AtomicU32::new(0),
         }
+    }
+    fn current_url(&self, fallback: &str) -> String {
+        self.active_url
+            .read()
+            .map(|u| u.clone())
+            .unwrap_or_else(|_| fallback.to_string())
     }
     fn all(&self) -> Vec<Arc<Seg>> {
         self.segs.lock().map(|v| v.clone()).unwrap_or_default()
@@ -212,13 +252,28 @@ impl Shared {
             .clone();
         let pos = victim.start + victim.downloaded.load(Ordering::Acquire);
         let end = victim.end.load(Ordering::Acquire);
-        let mid = pos + (end + 1 - pos) / 2;
+        let mid = pos + (end - pos) / 2 + 1;
         // 先缩短原段,原连接写到新边界后会自行停止
         victim.end.store(mid - 1, Ordering::Release);
         let fresh = Seg::new(mid, end, 0);
         fresh.claimed.store(true, Ordering::Release);
         segs.push(fresh.clone());
         Some(fresh)
+    }
+}
+
+struct ActiveThreadGuard(Arc<Shared>);
+
+impl ActiveThreadGuard {
+    fn enter(shared: Arc<Shared>) -> Self {
+        shared.active_threads.fetch_add(1, Ordering::AcqRel);
+        Self(shared)
+    }
+}
+
+impl Drop for ActiveThreadGuard {
+    fn drop(&mut self) {
+        self.0.active_threads.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -259,6 +314,26 @@ pub async fn run(
     cancel: CancellationToken,
     on_progress: ProgressFn,
 ) -> Result<Outcome> {
+    run_with_options(
+        client,
+        spec,
+        DownloadOptions::default(),
+        limiter,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+pub async fn run_with_options(
+    client: &Client,
+    spec: DownloadSpec,
+    opts: DownloadOptions,
+    limiter: Arc<Limiter>,
+    cancel: CancellationToken,
+    on_progress: ProgressFn,
+) -> Result<Outcome> {
+    let origin_url = probe::validate_url(&spec.url)?;
     let part = part_path(&spec.dest);
     if let Some(dir) = spec.dest.parent() {
         tokio::fs::create_dir_all(dir).await?;
@@ -266,6 +341,14 @@ pub async fn run(
 
     let use_range = spec.accept_ranges && spec.size.is_some();
     let unknown_size = spec.size.is_none();
+    let mut initial_url = opts
+        .resolved_url
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| {
+            let norm = links::normalize_hf_url(&spec.url);
+            links::rewrite_hf_mirror(&norm, &opts.hf_mirror)
+        });
 
     // ---- 决定起始分段 ----
     let mut segments = spec.segments.clone();
@@ -279,8 +362,9 @@ pub async fn run(
                 .unwrap_or(false)
             && part.exists();
         if ok {
-            // 续传前确认服务器文件没有变化
-            match probe::probe(client, &spec.url).await {
+            // 续传前确认服务器文件没有变化，并刷新预签名目标地址
+            match probe::probe_with_headers(client, &spec.url, &opts.headers, &opts.hf_mirror).await
+            {
                 Ok(p) => {
                     if p.size != spec.size {
                         ok = false;
@@ -289,6 +373,14 @@ pub async fn run(
                         if a != b {
                             ok = false;
                         }
+                    }
+                    if let (Some(a), Some(b)) = (&p.linked_etag, &opts.linked_etag) {
+                        if a != b {
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        initial_url = p.resolved_url;
                     }
                 }
                 Err(e) if e.retryable() => return Err(e),
@@ -334,7 +426,7 @@ pub async fn run(
         }
     }
 
-    let shared = Arc::new(Shared::from(&segments));
+    let shared = Arc::new(Shared::from(&segments, initial_url));
     let stop = cancel.child_token();
     let mut set: JoinSet<Result<()>> = JoinSet::new();
     let workers = if use_range {
@@ -342,16 +434,24 @@ pub async fn run(
     } else {
         1
     };
+    let buf_cap = write_buf_size(spec.size);
     for _ in 0..workers {
         let ctx = WorkerCtx {
             client: client.clone(),
-            url: spec.url.clone(),
+            spec_url: spec.url.clone(),
+            origin_url: origin_url.clone(),
+            headers: opts.headers.clone(),
+            hf_mirror: opts.hf_mirror.clone(),
+            expected_size: spec.size,
+            expected_etag: spec.etag.clone(),
+            expected_linked_etag: opts.linked_etag.clone(),
             part: part.clone(),
             shared: shared.clone(),
             stop: stop.clone(),
             limiter: limiter.clone(),
             use_range,
             unknown_size,
+            buf_cap,
         };
         set.spawn(worker(ctx));
     }
@@ -381,6 +481,7 @@ pub async fn run(
                     speed: meter.update(total),
                     segments: shared.snapshot(),
                     restarted: restarted && first_emit,
+                    active_threads: shared.active_threads.load(Ordering::Acquire),
                 });
                 first_emit = false;
             }
@@ -394,6 +495,7 @@ pub async fn run(
         speed: 0,
         segments: snapshot.clone(),
         restarted: restarted && first_emit,
+        active_threads: 0,
     });
 
     if let Some(e) = first_err {
@@ -425,13 +527,77 @@ pub async fn run(
 
 struct WorkerCtx {
     client: Client,
-    url: String,
+    spec_url: String,
+    origin_url: url::Url,
+    headers: HttpHeaders,
+    hf_mirror: String,
+    expected_size: Option<u64>,
+    expected_etag: Option<String>,
+    expected_linked_etag: Option<String>,
     part: PathBuf,
     shared: Arc<Shared>,
     stop: CancellationToken,
     limiter: Arc<Limiter>,
     use_range: bool,
     unknown_size: bool,
+    buf_cap: usize,
+}
+
+enum SegErr {
+    Engine(EngineError),
+    PresignedExpired { failed_gen: u64, status: u16 },
+}
+
+async fn refresh_presigned_url(ctx: &WorkerCtx, failed_gen: u64, status: u16) -> Result<()> {
+    let _guard = tokio::select! {
+        _ = ctx.stop.cancelled() => return Ok(()),
+        g = ctx.shared.refresh_lock.lock() => g,
+    };
+    if ctx.stop.is_cancelled() {
+        return Ok(());
+    }
+    let cur_gen = ctx.shared.url_generation.load(Ordering::Acquire);
+    if cur_gen > failed_gen {
+        // 其它 worker 已完成刷新，直接复用新 URL
+        return Ok(());
+    }
+    if ctx.shared.refresh_count.load(Ordering::Acquire) >= MAX_REFRESH {
+        return Err(EngineError::Status(status));
+    }
+    ctx.shared.refresh_count.fetch_add(1, Ordering::AcqRel);
+
+    let p =
+        probe::probe_with_headers(&ctx.client, &ctx.spec_url, &ctx.headers, &ctx.hf_mirror).await?;
+    if let Some(expected_sz) = ctx.expected_size {
+        if p.size != Some(expected_sz) {
+            return Err(match p.size {
+                Some(actual) => EngineError::SizeMismatch {
+                    expected: expected_sz,
+                    actual,
+                },
+                None => EngineError::Status(status),
+            });
+        }
+    }
+    if let (Some(a), Some(b)) = (&p.etag, &ctx.expected_etag) {
+        if a != b {
+            return Err(EngineError::Other(
+                "远端文件 ETag 已变化，请重新下载".into(),
+            ));
+        }
+    }
+    if let (Some(a), Some(b)) = (&p.linked_etag, &ctx.expected_linked_etag) {
+        if a != b {
+            return Err(EngineError::Other(
+                "远端文件 X-Linked-Etag 已变化，请重新下载".into(),
+            ));
+        }
+    }
+    if let Ok(mut u) = ctx.shared.active_url.write() {
+        *u = p.resolved_url;
+    }
+    ctx.shared.url_generation.fetch_add(1, Ordering::AcqRel);
+    Ok(())
 }
 
 async fn worker(ctx: WorkerCtx) -> Result<()> {
@@ -442,20 +608,34 @@ async fn worker(ctx: WorkerCtx) -> Result<()> {
                 return Ok(());
             }
             let before = seg.downloaded.load(Ordering::Acquire);
-            match fetch_segment(&ctx, &seg).await {
+            let res = {
+                let _active = ActiveThreadGuard::enter(ctx.shared.clone());
+                fetch_segment(&ctx, &seg).await
+            };
+            match res {
                 Ok(()) => break,
-                Err(e) if e.retryable() && attempt < MAX_RETRIES => {
+                Err(SegErr::PresignedExpired { failed_gen, status }) => {
+                    refresh_presigned_url(&ctx, failed_gen, status).await?;
+                    if ctx.stop.is_cancelled() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Err(SegErr::Engine(e)) if e.retryable() && attempt < MAX_RETRIES => {
                     if seg.downloaded.load(Ordering::Acquire) > before {
                         attempt = 0;
                     }
                     attempt += 1;
-                    let delay = Duration::from_millis(500u64 << attempt.min(5));
+                    let delay = match e.retry_after_secs() {
+                        Some(secs) => Duration::from_secs(secs.min(30)),
+                        None => Duration::from_millis(500u64 << attempt.min(5)),
+                    };
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
                         _ = ctx.stop.cancelled() => return Ok(()),
                     }
                 }
-                Err(e) => return Err(e),
+                Err(SegErr::Engine(e)) => return Err(e),
             }
         }
         if ctx.stop.is_cancelled() {
@@ -465,7 +645,7 @@ async fn worker(ctx: WorkerCtx) -> Result<()> {
     Ok(())
 }
 
-async fn fetch_segment(ctx: &WorkerCtx, seg: &Seg) -> Result<()> {
+async fn fetch_segment(ctx: &WorkerCtx, seg: &Seg) -> std::result::Result<(), SegErr> {
     if !ctx.use_range {
         // 不能续传:每次尝试都从头开始
         seg.downloaded.store(0, Ordering::Release);
@@ -476,35 +656,68 @@ async fn fetch_segment(ctx: &WorkerCtx, seg: &Seg) -> Result<()> {
     let offset = seg.start + seg.downloaded.load(Ordering::Acquire);
     let end = seg.end.load(Ordering::Acquire);
 
-    let mut req = ctx.client.get(&ctx.url);
-    if ctx.use_range {
-        req = req.header(RANGE, format!("bytes={offset}-{end}"));
-    }
-    let resp = req.send().await?;
+    let gen_before = ctx.shared.url_generation.load(Ordering::Acquire);
+    let used_url = ctx.shared.current_url(&ctx.spec_url);
+    let target_url = probe::validate_url(&used_url).map_err(SegErr::Engine)?;
+    let range_hdr = ctx.use_range.then(|| format!("bytes={offset}-{end}"));
+
+    let out = probe::send_with_safe_redirects(
+        &ctx.client,
+        Method::GET,
+        &target_url,
+        &ctx.origin_url,
+        &ctx.headers,
+        range_hdr.as_deref(),
+    )
+    .await
+    .map_err(SegErr::Engine)?;
+    let resp = out.resp;
     let status = resp.status();
+    let code = status.as_u16();
+    if code == 429 || code == 503 {
+        let retry_after_secs = probe::parse_retry_after(resp.headers());
+        return Err(SegErr::Engine(EngineError::RateLimited {
+            retry_after_secs,
+        }));
+    }
+    if matches!(code, 401 | 403 | 410) && used_url != ctx.spec_url {
+        return Err(SegErr::PresignedExpired {
+            failed_gen: gen_before,
+            status: code,
+        });
+    }
     if ctx.use_range {
-        if status.as_u16() == 200 {
-            return Err(EngineError::RangeNotSupported);
+        if code == 200 {
+            return Err(SegErr::Engine(EngineError::RangeNotSupported));
         }
-        if status.as_u16() != 206 {
-            return Err(EngineError::Status(status.as_u16()));
+        if code != 206 {
+            return Err(SegErr::Engine(EngineError::Status(code)));
         }
     } else if !status.is_success() {
-        return Err(EngineError::Status(status.as_u16()));
+        return Err(SegErr::Engine(EngineError::Status(code)));
     }
 
-    let mut file = OpenOptions::new().write(true).open(&ctx.part).await?;
-    file.seek(SeekFrom::Start(offset)).await?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(&ctx.part)
+        .await
+        .map_err(|e| SegErr::Engine(e.into()))?;
+    file.seek(SeekFrom::Start(offset))
+        .await
+        .map_err(|e| SegErr::Engine(e.into()))?;
 
     let mut stream = resp.bytes_stream();
-    let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BUF);
+    let mut buf: Vec<u8> = Vec::with_capacity(ctx.buf_cap);
     let mut last_flush = Instant::now();
 
     let result: Result<()> = async {
         loop {
             let item = tokio::select! {
                 _ = ctx.stop.cancelled() => break,
-                item = stream.next() => item,
+                item = tokio::time::timeout(STALL_TIMEOUT, stream.next()) => match item {
+                    Ok(next) => next,
+                    Err(_) => return Err(EngineError::Stalled),
+                },
             };
             let Some(item) = item else { break };
             let chunk = item?;
@@ -517,7 +730,7 @@ async fn fetch_segment(ctx: &WorkerCtx, seg: &Seg) -> Result<()> {
             }
             ctx.limiter.acquire(take).await;
             buf.extend_from_slice(&chunk[..take]);
-            if buf.len() >= WRITE_BUF || last_flush.elapsed() >= FLUSH_INTERVAL {
+            if buf.len() >= ctx.buf_cap || last_flush.elapsed() >= FLUSH_INTERVAL {
                 flush_buf(&mut file, &mut buf, seg).await?;
                 last_flush = Instant::now();
             }
@@ -531,14 +744,14 @@ async fn fetch_segment(ctx: &WorkerCtx, seg: &Seg) -> Result<()> {
 
     // 无论成功、暂停还是出错,都先把已收到的数据落盘再计数
     let flushed = flush_buf(&mut file, &mut buf, seg).await;
-    result?;
-    flushed?;
+    result.map_err(SegErr::Engine)?;
+    flushed.map_err(SegErr::Engine)?;
 
     if ctx.stop.is_cancelled() {
         return Ok(());
     }
     if !ctx.unknown_size && seg.remaining() > 0 {
-        return Err(EngineError::UnexpectedEof);
+        return Err(SegErr::Engine(EngineError::UnexpectedEof));
     }
     Ok(())
 }
@@ -569,11 +782,13 @@ mod unit {
             (1 << 20, 8),
             ((5 << 20) + 3, 8),
             (100 << 20, 64),
+            (128 << 20, 128),
         ] {
             let segs = split_segments(size, n);
             assert!(segments_valid(&segs, size), "size={size} n={n}");
             assert!(segs.len() <= MAX_CONNECTIONS);
         }
+        assert_eq!(split_segments(64 << 20, 64).len(), 64);
         assert!(split_segments(0, 8).is_empty());
     }
 

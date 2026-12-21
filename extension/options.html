@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>my-flash 下载助手 — 设置</title>
+    <style>
+      :root {
+        --bg: #f4f6fa;
+        --panel: #ffffff;
+        --line: #e3e7ee;
+        --text: #1c2330;
+        --muted: #6b7587;
+        --brand: #1e6ef0;
+        --brand-hover: #155bd8;
+        --brand-soft: #e6efff;
+        --danger: #d9363e;
+        --danger-soft: #ffecee;
+        --ok: #1a9d5b;
+        --ok-soft: #e6f7ee;
+        --warn: #b87400;
+        --warn-soft: #fff5df;
+        color-scheme: light;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #12161d;
+          --panel: #1a2029;
+          --line: #2a3340;
+          --text: #e6eaf1;
+          --muted: #8b95a7;
+          --brand: #4c8dff;
+          --brand-hover: #3a7ef0;
+          --brand-soft: #1d2b44;
+          --danger: #ff6b72;
+          --danger-soft: #3a1f24;
+          --ok: #3ccf86;
+          --ok-soft: #183226;
+          --warn: #f5b942;
+          --warn-soft: #382b12;
+          color-scheme: dark;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 28px 16px 48px;
+        background: var(--bg);
+        color: var(--text);
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        font-size: 14px;
+        line-height: 1.5;
+      }
+
+      .container {
+        max-width: 720px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+
+      .page-header {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+
+      .page-header img {
+        border-radius: 8px;
+      }
+
+      .page-header h1 {
+        margin: 0;
+        font-size: 20px;
+        font-weight: 700;
+      }
+
+      .subtitle {
+        margin: 2px 0 0;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 18px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .card-title {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 700;
+      }
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .field-row {
+        display: grid;
+        grid-template-columns: 160px 1fr;
+        gap: 14px;
+      }
+
+      @media (max-width: 560px) {
+        .field-row {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      label {
+        font-size: 13px;
+        font-weight: 600;
+      }
+
+      .hint {
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      input[type="number"],
+      input[type="text"],
+      input[type="password"],
+      textarea {
+        width: 100%;
+        padding: 8px 11px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 13px;
+      }
+
+      textarea {
+        min-height: 88px;
+        resize: vertical;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+      }
+
+      input:focus-visible,
+      textarea:focus-visible,
+      button:focus-visible {
+        outline: 2px solid var(--brand);
+        outline-offset: 1px;
+      }
+
+      .token-wrap {
+        display: flex;
+        gap: 8px;
+      }
+
+      .token-wrap input {
+        flex: 1;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+
+      .check-item {
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+        cursor: pointer;
+      }
+
+      .check-item input[type="checkbox"] {
+        margin-top: 3px;
+        width: 16px;
+        height: 16px;
+        accent-color: var(--brand);
+        flex-shrink: 0;
+      }
+
+      .check-text {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .check-title {
+        font-size: 13px;
+        font-weight: 600;
+      }
+
+      .actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+
+      .btn-group {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .btn {
+        height: 36px;
+        padding: 0 15px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--panel);
+        color: var(--text);
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .btn:hover:not(:disabled) {
+        border-color: var(--brand);
+        color: var(--brand);
+        background: var(--brand-soft);
+      }
+
+      .btn.primary {
+        border-color: var(--brand);
+        background: var(--brand);
+        color: #ffffff;
+      }
+
+      .btn.primary:hover:not(:disabled) {
+        background: var(--brand-hover);
+        color: #ffffff;
+      }
+
+      .btn:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+      }
+
+      .status-box {
+        padding: 9px 12px;
+        border-radius: 8px;
+        font-size: 12px;
+        font-weight: 500;
+      }
+
+      .status-box[hidden] {
+        display: none;
+      }
+
+      .status-box.ok {
+        background: var(--ok-soft);
+        color: var(--ok);
+      }
+
+      .status-box.warn {
+        background: var(--warn-soft);
+        color: var(--warn);
+      }
+
+      .status-box.err {
+        background: var(--danger-soft);
+        color: var(--danger);
+      }
+
+      .privacy-note {
+        font-size: 12px;
+        color: var(--muted);
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="container">
+      <header class="page-header">
+        <img src="icons/icon48.png" alt="my-flash" width="36" height="36" />
+        <div>
+          <h1>my-flash 下载助手设置</h1>
+          <p class="subtitle">仅与本地 127.0.0.1 桌面端通信，Token 仅保存于浏览器本地存储</p>
+        </div>
+      </header>
+
+      <form id="settingsForm" novalidate>
+        <section class="card" style="margin-bottom: 16px;">
+          <h2 class="card-title">桌面端连接</h2>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="portInput">本地端口</label>
+              <input id="portInput" type="number" min="1024" max="65535" step="1" value="16800" />
+              <span class="hint">默认 16800（1024–65535）</span>
+            </div>
+
+            <div class="field">
+              <label for="tokenInput">配对令牌（X-MyFlash-Token）</label>
+              <div class="token-wrap">
+                <input
+                  id="tokenInput"
+                  type="password"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="粘贴 my-flash 桌面端设置中的桥接 Token"
+                />
+                <button id="toggleTokenBtn" class="btn" type="button">显示</button>
+              </div>
+              <span class="hint">在 my-flash 桌面端「设置 → 浏览器扩展桥接」中查看并复制</span>
+            </div>
+          </div>
+
+          <div class="btn-group">
+            <button id="testConnBtn" class="btn" type="button">测试连接</button>
+            <div id="testResult" class="status-box" role="status" aria-live="polite" hidden></div>
+          </div>
+        </section>
+
+        <section class="card" style="margin-bottom: 16px;">
+          <h2 class="card-title">接管与交互行为</h2>
+
+          <label class="check-item">
+            <input id="interceptInput" type="checkbox" checked />
+            <span class="check-text">
+              <span class="check-title">自动接管浏览器下载</span>
+              <span class="hint">匹配白名单扩展名且达到大小阈值时发送给 my-flash；桌面端离线或报错时自动放行浏览器默认下载。</span>
+            </span>
+          </label>
+
+          <label class="check-item">
+            <input id="openDialogInput" type="checkbox" checked />
+            <span class="check-text">
+              <span class="check-title">发送到桌面端时弹出新建窗口</span>
+              <span class="hint">关闭后将按默认目录和线程设置直接加入任务列表。</span>
+            </span>
+          </label>
+
+          <label class="check-item">
+            <input id="showVideoBtnInput" type="checkbox" checked />
+            <span class="check-text">
+              <span class="check-title">在网页视频上显示悬浮下载按钮</span>
+              <span class="hint">悬停在视频播放器上时显示低调的 my-flash 按钮（自动尊重下方网站黑名单）。</span>
+            </span>
+          </label>
+
+          <div class="field" style="max-width: 240px;">
+            <label for="minSizeInput">最小接管文件大小（MB）</label>
+            <input id="minSizeInput" type="number" min="0" max="10240" step="0.1" value="1" />
+            <span class="hint">设为 0 表示不限制大小（已知小于该值的文件将由浏览器直接下载）</span>
+          </div>
+        </section>
+
+        <section class="card" style="margin-bottom: 16px;">
+          <h2 class="card-title">过滤规则</h2>
+
+          <div class="field">
+            <label for="extensionsInput">接管扩展名白名单</label>
+            <textarea
+              id="extensionsInput"
+              spellcheck="false"
+              placeholder="zip, rar, 7z, mp4, gguf, safetensors ..."
+            ></textarea>
+            <span class="hint">使用逗号、空格或换行分隔，无需加点号。</span>
+          </div>
+
+          <div class="field">
+            <label for="blacklistInput">网站黑名单（每行一个域名）</label>
+            <textarea
+              id="blacklistInput"
+              spellcheck="false"
+              placeholder="example.com&#10;internal.company.local"
+            ></textarea>
+            <span class="hint">匹配域名及其子域名；黑名单站点不自动接管下载、不嗅探资源、不显示视频悬浮按钮。</span>
+          </div>
+        </section>
+
+        <div class="actions">
+          <div class="btn-group">
+            <button id="saveBtn" class="btn primary" type="submit">保存设置</button>
+            <button id="resetBtn" class="btn" type="button">恢复默认</button>
+          </div>
+          <div id="saveResult" class="status-box" role="status" aria-live="polite" hidden></div>
+        </div>
+      </form>
+
+      <p class="privacy-note">
+        安全说明：本扩展不会向任何外部服务器上传浏览记录、Cookie 或下载链接；Cookie 仅在触发下载/解析时发送至本机 http://127.0.0.1。
+      </p>
+    </main>
+
+    <script src="options.js"></script>
+  </body>
+</html>

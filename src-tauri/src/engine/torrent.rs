@@ -517,20 +517,19 @@ pub fn is_local_torrent_path(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("torrent"))
         .unwrap_or(false);
-    if !ext_ok || !path.is_absolute() {
-        return false;
-    }
     #[cfg(windows)]
     {
-        matches!(
-            path.components().next(),
-            Some(std::path::Component::Prefix(p))
-                if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
-        )
+        ext_ok
+            && path.is_absolute()
+            && matches!(
+                path.components().next(),
+                Some(std::path::Component::Prefix(p))
+                    if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+            )
     }
     #[cfg(not(windows))]
     {
-        true
+        ext_ok && path.is_absolute()
     }
 }
 

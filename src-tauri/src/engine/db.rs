@@ -17,6 +17,8 @@ pub const SEEDING: &str = "seeding";
 
 pub const KIND_HTTP: &str = "http";
 pub const KIND_BT: &str = "bt";
+pub const KIND_HLS: &str = "hls";
+pub const KIND_VIDEO: &str = "video";
 
 /// 所有探测与下载默认走的本地代理。
 pub const DEFAULT_PROXY: &str = "http://127.0.0.1:7890";
@@ -42,13 +44,20 @@ pub struct Task {
     pub trashed: bool,
     pub created_at: i64,
     pub completed_at: Option<i64>,
-    /// `http` / `bt`
+    /// `http` / `bt` / `hls` / `video`
     pub kind: String,
     pub info_hash: Option<String>,
     /// BT 已选中的文件索引
     #[serde(skip)]
     pub bt_files: Vec<usize>,
     pub uploaded: u64,
+    pub category: String,
+    pub referer: Option<String>,
+    pub expected_sha256: Option<String>,
+    #[serde(skip)]
+    pub user_agent: Option<String>,
+    #[serde(skip)]
+    pub stream_meta: Option<String>,
 }
 
 impl Task {
@@ -77,7 +86,7 @@ pub struct NewTask {
     pub connections: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub download_dir: String,
@@ -90,6 +99,44 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// BT 任务完成后继续做种
     pub seed_after_complete: bool,
+    pub auto_categorize: bool,
+    pub hf_mirror: String,
+    pub bridge_enabled: bool,
+    pub bridge_port: u16,
+    pub bridge_token: String,
+    pub ytdlp_path: String,
+    pub ffmpeg_path: String,
+    pub theme: String,
+    pub after_complete: String,
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let token = if self.bridge_token.is_empty() {
+            ""
+        } else {
+            "***"
+        };
+        f.debug_struct("Settings")
+            .field("download_dir", &self.download_dir)
+            .field("max_concurrent", &self.max_concurrent)
+            .field("connections", &self.connections)
+            .field("speed_limit_kb", &self.speed_limit_kb)
+            .field("proxy", &self.proxy)
+            .field("clipboard_watch", &self.clipboard_watch)
+            .field("close_to_tray", &self.close_to_tray)
+            .field("seed_after_complete", &self.seed_after_complete)
+            .field("auto_categorize", &self.auto_categorize)
+            .field("hf_mirror", &self.hf_mirror)
+            .field("bridge_enabled", &self.bridge_enabled)
+            .field("bridge_port", &self.bridge_port)
+            .field("bridge_token", &token)
+            .field("ytdlp_path", &self.ytdlp_path)
+            .field("ffmpeg_path", &self.ffmpeg_path)
+            .field("theme", &self.theme)
+            .field("after_complete", &self.after_complete)
+            .finish()
+    }
 }
 
 impl Default for Settings {
@@ -103,14 +150,50 @@ impl Default for Settings {
             clipboard_watch: true,
             close_to_tray: true,
             seed_after_complete: false,
+            auto_categorize: false,
+            hf_mirror: String::new(),
+            bridge_enabled: true,
+            bridge_port: 16800,
+            bridge_token: String::new(),
+            ytdlp_path: String::new(),
+            ffmpeg_path: String::new(),
+            theme: "system".to_string(),
+            after_complete: "none".to_string(),
         }
     }
+}
+
+/// 生成 16 字节（32 位小写 hex）的本地桥接鉴权 Token。
+pub fn generate_bridge_token() -> String {
+    let mut buf = [0u8; 16];
+    if let Err(e) = getrandom::fill(&mut buf) {
+        tracing::error!("生成随机 bridge_token 失败: {e}");
+        return String::new();
+    }
+    hex::encode(buf)
 }
 
 impl Settings {
     pub fn normalized(mut self) -> Self {
         self.max_concurrent = self.max_concurrent.clamp(1, 10);
-        self.connections = self.connections.clamp(1, 32);
+        self.connections = self.connections.clamp(1, 64);
+        self.bridge_port = self.bridge_port.clamp(1024, 65535);
+        self.hf_mirror = self.hf_mirror.trim().trim_end_matches('/').to_string();
+        self.ytdlp_path = self.ytdlp_path.trim().to_string();
+        self.ffmpeg_path = self.ffmpeg_path.trim().to_string();
+        self.bridge_token = self.bridge_token.trim().to_string();
+        if self.bridge_token.is_empty() {
+            self.bridge_token = generate_bridge_token();
+        }
+        self.theme = match self.theme.trim() {
+            "light" => "light".to_string(),
+            "dark" => "dark".to_string(),
+            _ => "system".to_string(),
+        };
+        self.after_complete = match self.after_complete.trim() {
+            "open_folder" => "open_folder".to_string(),
+            _ => "none".to_string(),
+        };
         self
     }
 }
@@ -119,7 +202,7 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
-const COLS: &str = "id,url,file_name,dir,size,downloaded,status,error,etag,accept_ranges,connections,segments,trashed,created_at,completed_at,kind,info_hash,bt_files,uploaded";
+const COLS: &str = "id,url,file_name,dir,size,downloaded,status,error,etag,accept_ranges,connections,segments,trashed,created_at,completed_at,kind,info_hash,bt_files,uploaded,category,referer,user_agent,expected_sha256,stream_meta";
 
 fn row_to_task(r: &Row) -> rusqlite::Result<Task> {
     let segments: String = r.get(11)?;
@@ -143,6 +226,11 @@ fn row_to_task(r: &Row) -> rusqlite::Result<Task> {
         info_hash: r.get(16)?,
         bt_files: serde_json::from_str(&r.get::<_, String>(17)?).unwrap_or_default(),
         uploaded: r.get::<_, i64>(18)?.max(0) as u64,
+        category: r.get(19)?,
+        referer: r.get(20)?,
+        user_agent: r.get(21)?,
+        expected_sha256: r.get(22)?,
+        stream_meta: r.get(23)?,
     })
 }
 
@@ -160,12 +248,17 @@ fn migrate(conn: &Connection) -> Result<()> {
         let rows = st.query_map([], |r| r.get::<_, String>(1))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    const ADD: [(&str, &str); 5] = [
+    const ADD: [(&str, &str); 10] = [
         ("kind", "TEXT NOT NULL DEFAULT 'http'"),
         ("info_hash", "TEXT"),
         ("torrent", "BLOB"),
         ("bt_files", "TEXT NOT NULL DEFAULT '[]'"),
         ("uploaded", "INTEGER NOT NULL DEFAULT 0"),
+        ("category", "TEXT NOT NULL DEFAULT 'other'"),
+        ("referer", "TEXT"),
+        ("user_agent", "TEXT"),
+        ("expected_sha256", "TEXT"),
+        ("stream_meta", "TEXT"),
     ];
     for (col, def) in ADD {
         if !existing.iter().any(|c| c.eq_ignore_ascii_case(col)) {
@@ -223,11 +316,22 @@ impl Db {
     }
 
     pub fn insert(&self, t: &NewTask) -> Result<Task> {
+        self.insert_http_ext(t, "other", None, None, None)
+    }
+
+    pub fn insert_http_ext(
+        &self,
+        t: &NewTask,
+        category: &str,
+        referer: Option<&str>,
+        user_agent: Option<&str>,
+        expected_sha256: Option<&str>,
+    ) -> Result<Task> {
         let id = {
             let c = self.c()?;
             c.execute(
-                "INSERT INTO tasks(url,file_name,dir,size,status,etag,accept_ranges,connections,created_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT INTO tasks(url,file_name,dir,size,status,etag,accept_ranges,connections,created_at,category,referer,user_agent,expected_sha256)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
                     t.url,
                     t.file_name,
@@ -237,7 +341,51 @@ impl Db {
                     t.etag,
                     t.accept_ranges as i64,
                     t.connections as i64,
-                    now()
+                    now(),
+                    category,
+                    referer,
+                    user_agent,
+                    expected_sha256
+                ],
+            )?;
+            c.last_insert_rowid()
+        };
+        self.get(id)?
+            .ok_or_else(|| EngineError::Other("插入后读取任务失败".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_special(
+        &self,
+        kind: &str,
+        url: &str,
+        file_name: &str,
+        dir: &str,
+        size: Option<u64>,
+        category: &str,
+        referer: Option<&str>,
+        user_agent: Option<&str>,
+        stream_meta: &str,
+        connections: u32,
+    ) -> Result<Task> {
+        let id = {
+            let c = self.c()?;
+            c.execute(
+                "INSERT INTO tasks(url,file_name,dir,size,status,accept_ranges,connections,created_at,kind,category,referer,user_agent,stream_meta)
+                 VALUES(?1,?2,?3,?4,?5,0,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    url,
+                    file_name,
+                    dir,
+                    size.map(|v| v as i64),
+                    QUEUED,
+                    connections as i64,
+                    now(),
+                    kind,
+                    category,
+                    referer,
+                    user_agent,
+                    stream_meta
                 ],
             )?;
             c.last_insert_rowid()
@@ -300,6 +448,22 @@ impl Db {
         self.c()?.execute(
             "UPDATE tasks SET uploaded=?2 WHERE id=?1",
             params![id, uploaded as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_stream_meta(&self, id: i64, meta: &str) -> Result<()> {
+        self.c()?.execute(
+            "UPDATE tasks SET stream_meta=?2 WHERE id=?1",
+            params![id, meta],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_expected_sha256(&self, id: i64, sha: Option<&str>) -> Result<()> {
+        self.c()?.execute(
+            "UPDATE tasks SET expected_sha256=?2 WHERE id=?1",
+            params![id, sha],
         )?;
         Ok(())
     }

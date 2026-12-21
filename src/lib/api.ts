@@ -3,7 +3,115 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type TaskStatus = "queued" | "downloading" | "paused" | "completed" | "seeding" | "error";
 
-export type TaskKind = "http" | "bt";
+export type TaskKind = "http" | "bt" | "hls" | "video";
+
+export type Category =
+  | "video"
+  | "audio"
+  | "archive"
+  | "program"
+  | "document"
+  | "model"
+  | "image"
+  | "other";
+
+export type HashAlgorithm = "sha256" | "md5";
+
+export type ThemeMode = "system" | "light" | "dark";
+
+export type AfterCompleteMode = "none" | "open_folder";
+
+export interface HttpHeaders {
+  referer?: string;
+  userAgent?: string;
+  cookie?: string;
+  authorization?: string;
+}
+
+export interface SegmentProgress {
+  start: number;
+  end: number;
+  downloaded: number;
+}
+
+export interface HashVerifyResult {
+  algorithm: HashAlgorithm;
+  actual: string;
+  expected: string | null;
+  matched: boolean | null;
+}
+
+export interface StreamVariant {
+  id: string;
+  label: string;
+  url: string;
+  audioUrl: string | null;
+  bandwidth: number | null;
+  resolution: string | null;
+  codecs: string | null;
+  encrypted: boolean;
+}
+
+export interface StreamInfo {
+  url: string;
+  streamType: "hls" | "dash";
+  title: string;
+  variants: StreamVariant[];
+}
+
+export interface AddStreamReq {
+  url: string;
+  variantUrl: string;
+  audioUrl?: string | null;
+  streamType: "hls" | "dash";
+  fileName?: string;
+  dir?: string;
+  connections?: number;
+  headers?: HttpHeaders;
+}
+
+export interface MediaFormat {
+  formatId: string;
+  label: string;
+  ext: string;
+  resolution: string | null;
+  filesize: number | null;
+  audioOnly: boolean;
+}
+
+export interface MediaInfo {
+  url: string;
+  title: string;
+  uploader: string | null;
+  duration: number | null;
+  thumbnail: string | null;
+  formats: MediaFormat[];
+}
+
+export interface AddMediaReq {
+  url: string;
+  formatId: string;
+  fileName?: string;
+  dir?: string;
+  connections?: number;
+  headers?: HttpHeaders;
+}
+
+export interface ToolStatus {
+  ytdlpPath: string | null;
+  ytdlpVersion: string | null;
+  ffmpegPath: string | null;
+  ffmpegVersion: string | null;
+}
+
+export interface BridgeNewTaskEvent {
+  url: string;
+  fileName?: string;
+  referer?: string;
+  userAgent?: string;
+  cookie?: string;
+  mode?: "auto" | "stream" | "video";
+}
 
 export interface Task {
   id: number;
@@ -24,6 +132,9 @@ export interface Task {
   trashed: boolean;
   createdAt: number;
   completedAt: number | null;
+  category: Category;
+  referer: string | null;
+  expectedSha256: string | null;
 }
 
 export interface Settings {
@@ -36,6 +147,15 @@ export interface Settings {
   closeToTray: boolean;
   /** BT 任务完成后继续做种 */
   seedAfterComplete: boolean;
+  autoCategorize: boolean;
+  hfMirror: string;
+  bridgeEnabled: boolean;
+  bridgePort: number;
+  bridgeToken: string;
+  ytdlpPath: string;
+  ffmpegPath: string;
+  theme: ThemeMode;
+  afterComplete: AfterCompleteMode;
 }
 
 export interface Probe {
@@ -43,7 +163,13 @@ export interface Probe {
   size: number | null;
   acceptRanges: boolean;
   etag: string | null;
+  lastModified: string | null;
   fileName: string;
+  resolvedUrl: string;
+  linkedEtag: string | null;
+  isHuggingFace: boolean;
+  category: Category;
+  isStream: boolean;
 }
 
 export interface NewItem {
@@ -51,6 +177,8 @@ export interface NewItem {
   dir?: string;
   fileName?: string;
   connections?: number;
+  headers?: HttpHeaders;
+  expectedSha256?: string;
 }
 
 export interface AddResult {
@@ -69,6 +197,10 @@ export interface ProgressEvent {
   upSpeed?: number;
   /** BT 任务:累计已上传字节 */
   uploaded?: number;
+  /** HTTP 多段下载:各分段实时进度 */
+  segments?: SegmentProgress[];
+  /** HTTP 多段下载:当前活跃线程数 */
+  activeThreads?: number;
 }
 
 export type TorrentSource = { type: "magnet"; uri: string } | { type: "file"; path: string };
@@ -97,19 +229,38 @@ export interface AddTorrentReq {
 
 export const api = {
   listTasks: () => invoke<Task[]>("list_tasks"),
-  probeUrl: (url: string) => invoke<Probe>("probe_url", { url }),
+  probeUrl: (url: string, headers?: HttpHeaders) =>
+    invoke<Probe>("probe_url", headers ? { url, headers } : { url }),
   addTasks: (items: NewItem[]) => invoke<AddResult[]>("add_tasks", { items }),
   pauseTask: (id: number) => invoke<void>("pause_task", { id }),
+  pauseTasks: (ids: number[]) => invoke<void>("pause_tasks", { ids }),
   resumeTask: (id: number) => invoke<void>("resume_task", { id }),
+  resumeTasks: (ids: number[]) => invoke<void>("resume_tasks", { ids }),
   pauseAll: () => invoke<void>("pause_all"),
   resumeAll: () => invoke<void>("resume_all"),
   redownloadTask: (id: number) => invoke<void>("redownload_task", { id }),
   removeTask: (id: number, deleteFile: boolean) =>
     invoke<void>("remove_task", { id, deleteFile }),
+  removeTasks: (ids: number[], deleteFile: boolean) =>
+    invoke<void>("remove_tasks", { ids, deleteFile }),
   restoreTask: (id: number) => invoke<void>("restore_task", { id }),
   renameTask: (id: number, name: string) => invoke<void>("rename_task", { id, name }),
+  verifyTaskHash: (id: number, algorithm: HashAlgorithm, expected?: string) =>
+    invoke<HashVerifyResult>(
+      "verify_task_hash",
+      expected !== undefined ? { id, algorithm, expected } : { id, algorithm },
+    ),
   inspectTorrent: (source: TorrentSource) => invoke<TorrentInfo>("inspect_torrent", { source }),
   addTorrent: (req: AddTorrentReq) => invoke<Task>("add_torrent", { req }),
+  inspectStream: (url: string, headers?: HttpHeaders) =>
+    invoke<StreamInfo>("inspect_stream", headers ? { url, headers } : { url }),
+  addStream: (req: AddStreamReq) => invoke<Task>("add_stream", { req }),
+  inspectMedia: (url: string, headers?: HttpHeaders) =>
+    invoke<MediaInfo>("inspect_media", headers ? { url, headers } : { url }),
+  addMedia: (req: AddMediaReq) => invoke<Task>("add_media", { req }),
+  getToolStatus: () => invoke<ToolStatus>("get_tool_status"),
+  installYtdlp: () => invoke<ToolStatus>("install_ytdlp"),
+  regenerateBridgeToken: () => invoke<string>("regenerate_bridge_token"),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
   openTaskFile: (id: number) => invoke<void>("open_task_file", { id }),
@@ -126,13 +277,19 @@ export async function subscribe(handlers: {
   removed: (id: number) => void;
   link: (url: string) => void;
   torrentFile: (path: string) => void;
+  bridgeNewTask?: (ev: BridgeNewTaskEvent) => void;
 }): Promise<UnlistenFn> {
-  const offs = await Promise.all([
+  const jobs: Promise<UnlistenFn>[] = [
     listen<ProgressEvent>("task-progress", (e) => handlers.progress(e.payload)),
     listen<Task>("task-updated", (e) => handlers.updated(e.payload)),
     listen<number>("task-removed", (e) => handlers.removed(e.payload)),
     listen<string>("clipboard-link", (e) => handlers.link(e.payload)),
     listen<string>("torrent-file", (e) => handlers.torrentFile(e.payload)),
-  ]);
+  ];
+  if (handlers.bridgeNewTask) {
+    const onBridge = handlers.bridgeNewTask;
+    jobs.push(listen<BridgeNewTaskEvent>("bridge-new-task", (e) => onBridge(e.payload)));
+  }
+  const offs = await Promise.all(jobs);
   return () => offs.forEach((off) => off());
 }

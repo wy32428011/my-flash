@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>my-flash 下载助手</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div class="brand">
+          <img class="brand-icon" src="icons/icon48.png" alt="my-flash" width="24" height="24" />
+          <div class="brand-meta">
+            <span class="brand-name">my-flash</span>
+            <span id="connStatus" class="conn-pill conn-offline" role="status" aria-live="polite">
+              <span class="conn-dot"></span>
+              <span id="connText">检测中...</span>
+            </span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="openOptionsBtn" class="icon-btn" type="button" title="打开设置" aria-label="打开设置">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <section class="toolbar">
+        <button id="inspectPageBtn" class="primary-btn" type="button">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="5 3 19 12 5 21 5 3" />
+          </svg>
+          <span>解析当前网页视频</span>
+        </button>
+        <label class="switch-row" title="自动接管符合条件的浏览器下载">
+          <span class="switch-label">自动接管</span>
+          <input id="interceptToggle" type="checkbox" />
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+      </section>
+
+      <section class="filter-bar">
+        <div id="filterChips" class="chips" role="tablist" aria-label="资源分类">
+          <button type="button" class="chip active" data-filter="all">全部</button>
+          <button type="button" class="chip" data-filter="stream">HLS/DASH</button>
+          <button type="button" class="chip" data-filter="video">视频</button>
+          <button type="button" class="chip" data-filter="model">大模型</button>
+          <button type="button" class="chip" data-filter="file">文件</button>
+        </div>
+        <div class="batch-actions">
+          <button id="sendAllBtn" class="link-btn" type="button" hidden>全部发送</button>
+          <button id="clearBtn" class="link-btn muted" type="button" hidden>清空</button>
+        </div>
+      </section>
+
+      <main id="resourceList" class="resource-list" aria-live="polite">
+        <div class="empty-state">
+          <div class="empty-title">暂未嗅探到资源</div>
+          <div class="empty-desc">播放视频或加载包含媒体、压缩包、大模型文件的网页后会自动显示。</div>
+        </div>
+      </main>
+
+      <footer id="toastBar" class="toast-bar" role="status" aria-live="polite">
+        <span id="toastText">仅与本地 127.0.0.1 通信</span>
+      </footer>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

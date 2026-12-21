@@ -598,6 +598,8 @@ async fn add_tasks_rejects_magnet() {
                 dir: None,
                 file_name: None,
                 connections: None,
+                headers: None,
+                expected_sha256: None,
             }])
             .await;
         assert_eq!(r[0].error.as_deref(), Some("磁力链接请通过 BT 解析添加"));
