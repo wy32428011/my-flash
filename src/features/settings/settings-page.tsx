@@ -28,6 +28,8 @@ import {
   type ToolStatus,
 } from "../../lib/api";
 import { applyTheme, useTasks } from "../../stores/tasks";
+import { percent } from "../../lib/format";
+import { useUpdater, type UpdaterStatus } from "../../stores/updater";
 import { toast } from "../../components/toast";
 
 const inputStyle = {
@@ -854,7 +856,17 @@ export function SettingsPage() {
               onChange={(v) => void toggleAutostart(v)}
             />
           </Field>
+
+          <Field label="启动时自动检查更新" hint="启动应用后自动检测 GitHub 上是否有新版本">
+            <Switch
+              label="启动时自动检查更新"
+              checked={draft.autoCheckUpdate}
+              onChange={(v) => set("autoCheckUpdate", v)}
+            />
+          </Field>
         </SectionCard>
+
+        <UpdateSectionCard />
       </div>
 
       <div
@@ -892,5 +904,67 @@ export function SettingsPage() {
         </div>
       </div>
     </div>
+  );
+}
+
+function UpdateSectionCard() {
+  const currentVersion = useUpdater((s) => s.currentVersion);
+  const status = useUpdater((s) => s.status);
+  const checkResult = useUpdater((s) => s.checkResult);
+  const progress = useUpdater((s) => s.progress);
+  const error = useUpdater((s) => s.error);
+  const checkUpdate = useUpdater((s) => s.checkUpdate);
+  const openDialog = useUpdater((s) => s.openDialog);
+
+  const busy = (["checking", "downloading", "verifying", "installing"] as UpdaterStatus[]).includes(status);
+  const hasUpdate = checkResult?.hasUpdate ?? false;
+  const pct = progress?.total ? Math.round(percent(progress.downloaded, progress.total)) : null;
+
+  let statusText = "尚未检查更新";
+  if (status === "checking") statusText = "正在检查更新…";
+  else if (status === "up-to-date") statusText = `当前已是最新版本 v${checkResult?.currentVersion || currentVersion}`;
+  else if (status === "available" && checkResult) statusText = `发现新版本 v${checkResult.latestVersion}`;
+  else if (status === "downloading") statusText = pct !== null ? `正在下载更新 ${pct}%` : "正在下载更新…";
+  else if (status === "verifying") statusText = "正在校验安装包…";
+  else if (status === "ready" && checkResult) statusText = `v${checkResult.latestVersion} 已就绪，可立即安装`;
+  else if (status === "installing") statusText = "正在启动安装程序…";
+  else if (status === "error") statusText = `检查/更新失败：${error ?? "未知错误"}`;
+
+  const openLabel =
+    status === "ready" ? "立即更新" : status === "downloading" || status === "verifying" ? "查看进度" : "查看更新";
+
+  return (
+    <SectionCard icon={RefreshCw} title="软件更新" description="检测 GitHub Releases 最新版本并下载安装">
+      <div className="flex flex-wrap items-center gap-3 py-1">
+        <div className="min-w-0 flex-1">
+          <div className="font-medium tabular-nums">当前版本：{currentVersion ? `v${currentVersion}` : "-"}</div>
+          <div className="mt-0.5 text-xs" style={{ color: status === "error" ? "var(--danger)" : "var(--muted)" }}>
+            {statusText}
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            className="flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] transition-colors hover:bg-[var(--panel-hover)] disabled:cursor-default disabled:opacity-50"
+            style={inputStyle}
+            onClick={() => void checkUpdate(false)}
+            disabled={busy}
+          >
+            <RefreshCw size={14} className={status === "checking" ? "animate-spin" : undefined} aria-hidden />
+            检查更新
+          </button>
+          {hasUpdate && (
+            <button
+              type="button"
+              className="cursor-pointer rounded-lg border-0 px-3.5 py-1.5 text-[13px] font-medium text-white"
+              style={{ background: "var(--brand)" }}
+              onClick={openDialog}
+            >
+              {openLabel}
+            </button>
+          )}
+        </div>
+      </div>
+    </SectionCard>
   );
 }

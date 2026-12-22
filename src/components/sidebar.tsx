@@ -1,5 +1,6 @@
 import {
   Archive,
+  ArrowUpCircle,
   CheckCircle2,
   Cpu,
   Download,
@@ -20,8 +21,9 @@ import {
   Music,
 } from "lucide-react";
 import { api, errorText, type Category, type ThemeMode } from "../lib/api";
-import { categoryLabel } from "../lib/format";
+import { categoryLabel, percent } from "../lib/format";
 import { applyTheme, inView, useTasks, type View } from "../stores/tasks";
+import { useUpdater } from "../stores/updater";
 import { toast } from "./toast";
 
 const NAV_ITEMS: { view: View; label: string; icon: typeof Download }[] = [
@@ -245,7 +247,67 @@ export function Sidebar() {
             {bridgeEnabled ? `扩展桥接 :${bridgePort}` : "扩展桥接已关闭"}
           </span>
         </button>
+
+        <UpdateFooter />
       </div>
     </nav>
+  );
+}
+
+function UpdateFooter() {
+  const setView = useTasks((s) => s.setView);
+  const currentVersion = useUpdater((s) => s.currentVersion);
+  const status = useUpdater((s) => s.status);
+  const checkResult = useUpdater((s) => s.checkResult);
+  const progress = useUpdater((s) => s.progress);
+  const openDialog = useUpdater((s) => s.openDialog);
+
+  const showPill =
+    status === "available" ||
+    status === "downloading" ||
+    status === "verifying" ||
+    status === "ready" ||
+    status === "installing" ||
+    (status === "error" && Boolean(checkResult?.hasUpdate));
+
+  let pillLabel = "";
+  if (status === "downloading") {
+    const pct = progress?.total ? Math.round(percent(progress.downloaded, progress.total)) : null;
+    pillLabel = pct !== null ? `更新下载中 ${pct}%` : "更新下载中…";
+  } else if (status === "verifying") {
+    pillLabel = "正在校验更新…";
+  } else if (status === "ready") {
+    pillLabel = "点击安装更新";
+  } else if (status === "installing") {
+    pillLabel = "正在安装更新…";
+  } else if (status === "error" && checkResult?.hasUpdate) {
+    pillLabel = "更新失败，点击重试";
+  } else if (checkResult?.hasUpdate) {
+    pillLabel = `发现新版本 v${checkResult.latestVersion}`;
+  }
+
+  return (
+    <div className="flex flex-col gap-1">
+      {showPill && pillLabel && (
+        <button
+          type="button"
+          onClick={openDialog}
+          className="flex cursor-pointer items-center gap-1.5 rounded-full border-0 px-3 py-1.5 text-left text-xs font-medium"
+          style={{ background: "var(--brand-soft)", color: "var(--brand)" }}
+        >
+          <ArrowUpCircle size={15} className="shrink-0" aria-hidden />
+          <span className="truncate">{pillLabel}</span>
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={() => setView("settings")}
+        className="cursor-pointer rounded-md border-0 bg-transparent px-2.5 py-0.5 text-left text-[11px] tabular-nums hover:underline"
+        style={{ color: "var(--muted)" }}
+        title="查看版本与更新设置"
+      >
+        {currentVersion ? `v${currentVersion}` : "版本信息"}
+      </button>
+    </div>
   );
 }

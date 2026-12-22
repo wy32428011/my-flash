@@ -13,6 +13,7 @@ pub mod media;
 pub mod probe;
 pub mod stream;
 pub mod torrent;
+pub mod updater;
 
 #[cfg(test)]
 mod bt_tests;

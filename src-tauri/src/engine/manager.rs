@@ -260,6 +260,10 @@ impl Manager {
             .map_err(|_| EngineError::Other("内部锁已损坏".into()))
     }
 
+    pub fn http_client(&self) -> Client {
+        self.client.read().map(|c| c.clone()).unwrap_or_default()
+    }
+
     fn store_secret_headers(&self, id: i64, headers: &HttpHeaders) {
         if let Some(secret) = SecretHeaders::from_http(headers) {
             if let Ok(mut map) = self.secret_headers.lock() {

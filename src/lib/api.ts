@@ -156,6 +156,8 @@ export interface Settings {
   ffmpegPath: string;
   theme: ThemeMode;
   afterComplete: AfterCompleteMode;
+  /** 启动时自动检查 GitHub 更新 */
+  autoCheckUpdate: boolean;
 }
 
 export interface Probe {
@@ -265,7 +267,53 @@ export const api = {
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
   openTaskFile: (id: number) => invoke<void>("open_task_file", { id }),
   revealTaskFile: (id: number) => invoke<void>("reveal_task_file", { id }),
+  getAppVersion: () => invoke<string>("get_app_version"),
+  checkUpdate: () => invoke<UpdateCheckResult>("check_update"),
+  downloadUpdate: () => invoke<DownloadedUpdate>("download_update"),
+  cancelUpdateDownload: () => invoke<boolean>("cancel_update_download"),
+  installUpdate: () => invoke<InstallOutcome>("install_update"),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 };
+
+export interface UpdateAsset {
+  name: string;
+  downloadUrl: string;
+  size: number;
+  sha256: string | null;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string | null;
+  htmlUrl: string;
+  asset: UpdateAsset | null;
+}
+
+export type UpdateStage = "downloading" | "verifying" | "ready";
+
+export interface UpdateProgress {
+  version: string;
+  downloaded: number;
+  total: number | null;
+  speed: number;
+  stage: UpdateStage;
+}
+
+export interface DownloadedUpdate {
+  version: string;
+  fileName: string;
+  size: number;
+  sha256Verified: boolean;
+}
+
+export interface InstallOutcome {
+  restarted: boolean;
+  message: string;
+}
 
 export function errorText(e: unknown): string {
   return typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
@@ -278,6 +326,7 @@ export async function subscribe(handlers: {
   link: (url: string) => void;
   torrentFile: (path: string) => void;
   bridgeNewTask?: (ev: BridgeNewTaskEvent) => void;
+  updateProgress?: (p: UpdateProgress) => void;
 }): Promise<UnlistenFn> {
   const jobs: Promise<UnlistenFn>[] = [
     listen<ProgressEvent>("task-progress", (e) => handlers.progress(e.payload)),
@@ -289,6 +338,10 @@ export async function subscribe(handlers: {
   if (handlers.bridgeNewTask) {
     const onBridge = handlers.bridgeNewTask;
     jobs.push(listen<BridgeNewTaskEvent>("bridge-new-task", (e) => onBridge(e.payload)));
+  }
+  if (handlers.updateProgress) {
+    const onUpdateProgress = handlers.updateProgress;
+    jobs.push(listen<UpdateProgress>("update-progress", (e) => onUpdateProgress(e.payload)));
   }
   const offs = await Promise.all(jobs);
   return () => offs.forEach((off) => off());

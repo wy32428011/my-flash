@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod engine;
 pub mod services;
+mod updater_install;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -209,10 +210,18 @@ pub fn run() {
             });
             let bridge_slot = Arc::new(tokio::sync::Mutex::new(None));
 
+            let updates_dir = app
+                .path()
+                .app_cache_dir()
+                .unwrap_or_else(|_| data_dir.join("cache"))
+                .join("updates");
+            let updater = Arc::new(engine::updater::Updater::new(updates_dir));
+
             app.manage(AppState {
                 manager: manager.clone(),
                 bridge: bridge_slot.clone(),
                 bridge_callback: bridge_callback.clone(),
+                updater,
             });
 
             // setup 不在 tokio 运行时内,调度器要 spawn 任务,必须先进入 tauri 的运行时
@@ -279,6 +288,12 @@ pub fn run() {
             commands::save_settings,
             commands::open_task_file,
             commands::reveal_task_file,
+            commands::get_app_version,
+            commands::check_update,
+            commands::download_update,
+            commands::cancel_update_download,
+            commands::install_update,
+            commands::open_external_url,
         ])
         .build(tauri::generate_context!())
         .expect("构建 tauri 应用失败");
@@ -287,6 +302,7 @@ pub fn run() {
         if let RunEvent::ExitRequested { .. } = event {
             // 退出前优雅关闭桥接服务并暂停所有任务落盘,下次启动自动恢复
             if let Some(state) = handle.try_state::<AppState>() {
+                state.updater.cancel_download();
                 let m = state.manager.clone();
                 let b = state.bridge.clone();
                 tauri::async_runtime::block_on(async move {

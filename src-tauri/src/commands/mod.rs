@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::engine::checksum::HashVerifyResult;
 use crate::engine::db::{Settings, Task};
@@ -15,12 +15,15 @@ use crate::engine::media::{MediaInfo, ToolStatus};
 use crate::engine::probe::{HttpHeaders, Probe};
 use crate::engine::stream::StreamInfo;
 use crate::engine::torrent::{TorrentInfo, TorrentSource};
+use crate::engine::updater::{DownloadedUpdate, TargetPlatform, UpdateCheckResult, Updater};
 use crate::services::bridge::{BridgeCallback, BridgeHandle};
+use crate::updater_install::InstallOutcome;
 
 pub struct AppState {
     pub manager: Arc<Manager>,
     pub bridge: Arc<tokio::sync::Mutex<Option<BridgeHandle>>>,
     pub bridge_callback: BridgeCallback,
+    pub updater: Arc<Updater>,
 }
 
 #[derive(Debug, Serialize)]
@@ -243,5 +246,59 @@ pub fn reveal_task_file(app: AppHandle, state: State<'_, AppState>, id: i64) -> 
     } else {
         return Err(CmdError("目录不存在".into()));
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_app_version() -> String {
+    crate::engine::updater::CURRENT_VERSION.to_string()
+}
+
+#[tauri::command]
+pub async fn check_update(state: State<'_, AppState>) -> CmdResult<UpdateCheckResult> {
+    let client = state.manager.http_client();
+    Ok(state
+        .updater
+        .check(&client, TargetPlatform::current())
+        .await?)
+}
+
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<DownloadedUpdate> {
+    let client = state.manager.http_client();
+    let handle = app.clone();
+    let info = state
+        .updater
+        .download(&client, move |progress| {
+            let _ = handle.emit("update-progress", progress);
+        })
+        .await?;
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn cancel_update_download(state: State<'_, AppState>) -> bool {
+    state.updater.cancel_download()
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<InstallOutcome> {
+    Ok(
+        crate::updater_install::install_downloaded_update(&app, &state.manager, &state.updater)
+            .await?,
+    )
+}
+
+#[tauri::command]
+pub fn open_external_url(app: AppHandle, url: String) -> CmdResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let validated = crate::engine::updater::validate_github_repo_url(&url)?;
+    app.opener().open_url(validated.as_str(), None::<&str>)?;
     Ok(())
 }

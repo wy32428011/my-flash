@@ -108,6 +108,7 @@ pub struct Settings {
     pub ffmpeg_path: String,
     pub theme: String,
     pub after_complete: String,
+    pub auto_check_update: bool,
 }
 
 impl std::fmt::Debug for Settings {
@@ -135,6 +136,7 @@ impl std::fmt::Debug for Settings {
             .field("ffmpeg_path", &self.ffmpeg_path)
             .field("theme", &self.theme)
             .field("after_complete", &self.after_complete)
+            .field("auto_check_update", &self.auto_check_update)
             .finish()
     }
 }
@@ -159,6 +161,7 @@ impl Default for Settings {
             ffmpeg_path: String::new(),
             theme: "system".to_string(),
             after_complete: "none".to_string(),
+            auto_check_update: true,
         }
     }
 }

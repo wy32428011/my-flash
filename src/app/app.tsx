@@ -3,6 +3,7 @@ import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { api, errorText, subscribe } from "../lib/api";
 import { isTorrentPath } from "../lib/format";
 import { applyTheme, clearLive, keepsLive, pushProgress, useTasks } from "../stores/tasks";
+import { useUpdater } from "../stores/updater";
 import { ToastHost, toast } from "../components/toast";
 import { Sidebar } from "../components/sidebar";
 import { TopBar } from "../features/tasks/top-bar";
@@ -10,6 +11,7 @@ import { TaskList } from "../features/tasks/task-list";
 import { TaskDetailDrawer } from "../features/tasks/task-detail-drawer";
 import { StatusBar } from "../components/status-bar";
 import { NewTaskDialog } from "../features/new-task/new-task-dialog";
+import { UpdateDialog } from "../features/updater/update-dialog";
 import { SettingsPage } from "../features/settings/settings-page";
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -30,7 +32,10 @@ export function App() {
   useEffect(() => {
     const st = useTasks.getState();
     let off: (() => void) | undefined;
+    let updateTimer: number | undefined;
     let cancelled = false;
+
+    void useUpdater.getState().initVersion();
 
     (async () => {
       try {
@@ -48,6 +53,7 @@ export function App() {
           link: (url) => useTasks.getState().openNewTask(url),
           torrentFile: (path) => useTasks.getState().openTorrents([path]),
           bridgeNewTask: (ev) => useTasks.getState().openBridgeTask(ev),
+          updateProgress: (p) => useUpdater.getState().onProgress(p),
         });
         if (cancelled) return un();
         off = un;
@@ -55,6 +61,11 @@ export function App() {
         if (cancelled) return;
         st.setAll(tasks);
         st.setSettings(settings);
+        if (settings.autoCheckUpdate) {
+          updateTimer = window.setTimeout(() => {
+            void useUpdater.getState().checkUpdate(true);
+          }, 3000);
+        }
       } catch (e) {
         if (!cancelled) setFatal(errorText(e));
       }
@@ -62,6 +73,7 @@ export function App() {
 
     return () => {
       cancelled = true;
+      if (updateTimer !== undefined) window.clearTimeout(updateTimer);
       off?.();
     };
   }, []);
@@ -77,7 +89,7 @@ export function App() {
       }
       if (e.key === "Escape") {
         const st = useTasks.getState();
-        if (st.newTaskOpen || isEditableElement(e.target)) return;
+        if (st.newTaskOpen || useUpdater.getState().dialogOpen || isEditableElement(e.target)) return;
         if (st.detailTaskId !== null) {
           e.preventDefault();
           st.setDetailTaskId(null);
@@ -148,6 +160,7 @@ export function App() {
       </div>
       <TaskDetailDrawer />
       <NewTaskDialog />
+      <UpdateDialog />
       {dragging && (
         <div
           aria-hidden
